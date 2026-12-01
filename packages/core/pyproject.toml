@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "unified-trading-execution"
-version = "0.0.2"
+version = "0.0.3"
 description = "A modular, plug-and-play order execution library for Python with adapters for Binance, Bybit, cTrader, Hyperliquid, Interactive Brokers and MetaTrader 5"
 requires-python = ">=3.11"
 license = {text = "Apache-2.0"}

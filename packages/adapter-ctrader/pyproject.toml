@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "unified-trading-execution-ctrader"
-version = "0.0.2"
+version = "0.0.3"
 description = "Development harness for the cTrader adapter shipped in unified-trading-execution"
 requires-python = ">=3.11"
 license = {text = "Apache-2.0"}
@@ -12,7 +12,7 @@ authors = [
     {name = "Syed Qaisar Jalil"},
 ]
 dependencies = [
-    "unified-trading-execution>=0.0.2",
+    "unified-trading-execution>=0.0.3",
 ]
 
 [project.optional-dependencies]
