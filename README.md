@@ -1,4 +1,15 @@
-# Unified Trading Execution
+<h1 align="center">Unified Trading Execution</h1>
+
+<p align="center">
+  <strong>One interface for placing, modifying, and tracking orders across crypto exchanges and traditional brokers.</strong>
+</p>
+
+<p align="center">
+  <a href="https://pypi.org/project/unified-trading-execution/"><img alt="PyPI version" src="https://img.shields.io/pypi/v/unified-trading-execution.svg"></a>
+  <a href="https://pypi.org/project/unified-trading-execution/"><img alt="Python versions" src="https://img.shields.io/pypi/pyversions/unified-trading-execution.svg"></a>
+  <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/License-Apache_2.0-blue.svg"></a>
+  <a href="https://github.com/aineurog/unified-trading-execution/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/aineurog/unified-trading-execution/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+</p>
 
 A modular, plug and play order execution library for Python. It provides one
 consistent interface for placing, modifying, and tracking orders across crypto
@@ -134,8 +145,7 @@ pointing at live funds.
 
 ## Documentation
 
-The full documentation is at
-**https://unified-trading-execution.readthedocs.io/** and covers:
+Full documentation lives in [docs/](docs/index.md) and covers:
 
 - Installation and the unified import namespace.
 - A quickstart for the async and sync APIs.
