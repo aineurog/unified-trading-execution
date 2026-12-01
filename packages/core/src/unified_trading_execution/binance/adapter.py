@@ -858,7 +858,7 @@ class BinanceAdapter(Adapter):
         if event_type == "listenKeyExpired":
             return
         if event_type == "error":
-            logger.error(
+            logger.warning(
                 "Binance %s user stream reported SDK error %r: %s",
                 product.value,
                 message.get("type"),
@@ -1324,8 +1324,8 @@ class BinanceAdapter(Adapter):
             ):
                 raise InvalidOrderError(
                     f"Binance rejected the {product.value} order for {symbol} because "
-                    "positionSide does not match the account mode. If the account is in "
-                    "Hedge Mode, set position_id to "
+                    "positionSide was not sent or does not match the account's "
+                    "position mode. If the account is in Hedge Mode, set position_id "
                     f"'{product.value}:{symbol}:LONG' or '{product.value}:{symbol}:SHORT'."
                 ) from exc
             raise
@@ -1433,6 +1433,7 @@ class BinanceAdapter(Adapter):
         response = await self._run_order_request(
             product,
             partial(getattr(client, method_name), symbol=symbol),
+            map_timeout=True,
         )
         open_ids: list[str] = []
         for entry in self._response_list(response, product, "position information"):
@@ -1646,11 +1647,14 @@ class BinanceAdapter(Adapter):
                 params["orderId"] = reference.platform_order_id
         try:
             if reference.product == BinanceProduct.COIN_M and reference.conditional:
-                response = await self._coin_m_algo_request("get", "algoOrder", params)
+                response = await self._coin_m_algo_request(
+                    "get", "algoOrder", params, map_timeout=True
+                )
             else:
                 response = await self._run_order_request(
                     reference.product,
                     lambda: getattr(client, method_names[reference.product])(**params),
+                    map_timeout=True,
                 )
         except OrderNotFoundError:
             if reference.product == BinanceProduct.COIN_M and reference.conditional:
@@ -1658,6 +1662,7 @@ class BinanceAdapter(Adapter):
                     "get",
                     "allAlgoOrders",
                     {"symbol": reference.symbol},
+                    map_timeout=True,
                 )
             else:
                 history_methods = {
@@ -1672,6 +1677,7 @@ class BinanceAdapter(Adapter):
                 history = await self._run_order_request(
                     reference.product,
                     lambda: getattr(client, history_method)(symbol=reference.symbol),
+                    map_timeout=True,
                 )
             if not isinstance(history, list):
                 raise PlatformError(
@@ -1763,6 +1769,7 @@ class BinanceAdapter(Adapter):
                     symbol=reference.symbol,
                     orderId=str(actual_order_id),
                 ),
+                map_timeout=True,
             )
         except OrderNotFoundError:
             return None
@@ -1956,6 +1963,7 @@ class BinanceAdapter(Adapter):
             response = await self._run_order_request(
                 product,
                 partial(getattr(client, method_name), symbol=symbol),
+                map_timeout=True,
             )
         except Exception as exc:
             logger.warning(
@@ -2296,6 +2304,7 @@ class BinanceAdapter(Adapter):
         response = await self._run_order_request(
             BinanceProduct.COIN_M,
             request if symbol is None else partial(request, symbol=symbol),
+            map_timeout=True,
         )
         return self._response_list(response, BinanceProduct.COIN_M, "open orders")
 
@@ -2491,6 +2500,7 @@ class BinanceAdapter(Adapter):
         response = await self._run_order_request(
             product,
             partial(getattr(client, method_name), symbol=symbol),
+            map_timeout=True,
         )
         for entry in self._response_list(response, product, "position information"):
             position = translate_position(
@@ -2654,6 +2664,7 @@ class BinanceAdapter(Adapter):
             response = await self._run_order_request(
                 product,
                 partial(client.futures_get_open_algo_orders, symbol=symbol),
+                map_timeout=True,
             )
             entries = self._response_list(response, product, "open algo orders")
         else:
@@ -2842,6 +2853,8 @@ class BinanceAdapter(Adapter):
         method: str,
         path: str,
         params: Mapping[str, object],
+        *,
+        map_timeout: bool = False,
     ) -> object:
         """Call a COIN-M ``/dapi/v1/algoOrder`` endpoint via the SDK transport.
 
@@ -2866,6 +2879,7 @@ class BinanceAdapter(Adapter):
                 True,
                 data=dict(params),
             ),
+            map_timeout=map_timeout,
         )
 
     async def _open_futures_algo_orders(
@@ -2877,9 +2891,12 @@ class BinanceAdapter(Adapter):
             response = await self._run_order_request(
                 BinanceProduct.USD_M,
                 partial(client.futures_get_open_algo_orders, symbol=symbol),
+                map_timeout=True,
             )
         else:
-            response = await self._coin_m_algo_request("get", "openAlgoOrders", {"symbol": symbol})
+            response = await self._coin_m_algo_request(
+                "get", "openAlgoOrders", {"symbol": symbol}, map_timeout=True
+            )
         return self._response_list(response, product, "open algo orders")
 
     async def _create_trailing_algo_order(
@@ -3010,7 +3027,7 @@ class BinanceAdapter(Adapter):
         updated_at = datetime.now(UTC)
         balances: dict[str, Balance] = {}
         if product == BinanceProduct.SPOT:
-            response = await self._run_order_request(product, client.get_account)
+            response = await self._run_order_request(product, client.get_account, map_timeout=True)
             if not isinstance(response, dict) or not isinstance(response.get("balances"), list):
                 raise PlatformError(
                     "Binance Spot account response has no balances list",
@@ -3031,7 +3048,9 @@ class BinanceAdapter(Adapter):
             if product == BinanceProduct.USD_M
             else "futures_coin_account_balance"
         )
-        response = await self._run_order_request(product, getattr(client, method_name))
+        response = await self._run_order_request(
+            product, getattr(client, method_name), map_timeout=True
+        )
         if not isinstance(response, list):
             raise PlatformError(
                 f"Binance {product.value} balances response is not a list",
@@ -3084,6 +3103,7 @@ class BinanceAdapter(Adapter):
                 partial(
                     client._request_futures_api, "get", "positionRisk", True, version=2, data=params
                 ),
+                map_timeout=True,
             )
         else:
             # COIN-M positionRisk uses 'pair' parameter, not 'symbol'.
@@ -3095,7 +3115,7 @@ class BinanceAdapter(Adapter):
                 request = partial(method, pair=pair)
             else:
                 request = method
-            response = await self._run_order_request(product, request)
+            response = await self._run_order_request(product, request, map_timeout=True)
         entries = self._response_list(response, product, "position risk")
         if symbol is None:
             return entries
@@ -3498,10 +3518,12 @@ class BinanceAdapter(Adapter):
             self._run_order_request(
                 BinanceProduct.USD_M,
                 client.futures_get_position_mode,
+                map_timeout=True,
             ),
             self._run_order_request(
                 BinanceProduct.COIN_M,
                 client.futures_coin_get_position_mode,
+                map_timeout=True,
             ),
         )
         usd_m_mode = self._parse_position_mode(usd_m_response)
@@ -3712,9 +3734,10 @@ class BinanceAdapter(Adapter):
                 response = await self._run_order_request(
                     current_product,
                     partial(request, symbol=symbol),
+                    map_timeout=True,
                 )
             else:
-                response = await self._run_order_request(current_product, request)
+                response = await self._run_order_request(current_product, request, map_timeout=True)
             open_orders = self._response_list(response, current_product, "open orders")
             if open_orders:
                 product_label = "USDⓈ-M" if current_product == BinanceProduct.USD_M else "COIN-M"
@@ -3728,11 +3751,13 @@ class BinanceAdapter(Adapter):
                     algo_response = await self._run_order_request(
                         current_product,
                         partial(algo_request, symbol=symbol),
+                        map_timeout=True,
                     )
                 else:
                     algo_response = await self._run_order_request(
                         current_product,
                         algo_request,
+                        map_timeout=True,
                     )
             else:
                 algo_params = {} if symbol is None else {"symbol": symbol}
@@ -3740,6 +3765,7 @@ class BinanceAdapter(Adapter):
                     "get",
                     "openAlgoOrders",
                     algo_params,
+                    map_timeout=True,
                 )
             algo_orders = self._response_list(
                 algo_response,
@@ -4330,7 +4356,9 @@ class BinanceAdapter(Adapter):
         orders: dict[str, OrderRecord] = {}
         open_ids: set[str] = set()
         for product, method_name in methods.items():
-            response = await self._run_order_request(product, getattr(client, method_name))
+            response = await self._run_order_request(
+                product, getattr(client, method_name), map_timeout=True
+            )
             for entry in self._response_list(response, product, "open orders"):
                 order = await self._translate_snapshot_order(product, entry)
                 if order is not None:
@@ -4350,12 +4378,14 @@ class BinanceAdapter(Adapter):
                 algo_response = await self._run_order_request(
                     product,
                     client.futures_get_open_algo_orders,
+                    map_timeout=True,
                 )
             else:
                 algo_response = await self._coin_m_algo_request(
                     "get",
                     "openAlgoOrders",
                     {},
+                    map_timeout=True,
                 )
             for entry in self._response_list(algo_response, product, "open algo orders"):
                 order = await self._translate_snapshot_order(
@@ -4428,7 +4458,7 @@ class BinanceAdapter(Adapter):
                 elif start_time is not None:
                     params["startTime"] = start_time
                 request = partial(getattr(client, methods[product]), **params)
-                response = await self._run_order_request(product, request)
+                response = await self._run_order_request(product, request, map_timeout=True)
                 trade_entries = self._response_list(response, product, "account trades")
                 for entry in trade_entries:
                     order_id = entry.get("orderId")
