@@ -299,6 +299,28 @@ async def test_fetch_positions_timeout_is_mapped_to_connection_error(
         await adapter.fetch_positions()
 
 
+@pytest.mark.parametrize(
+    "method_name",
+    ["get_account", "futures_account_balance", "futures_coin_account_balance"],
+)
+async def test_fetch_balances_timeout_is_mapped_to_connection_error(
+    method_name: str,
+    adapter: BinanceAdapter,
+    binance_client_mock: AsyncMock,
+) -> None:
+    adapter._connected = True
+    adapter._client = binance_client_mock
+    # fetch_balances gathers all three products at once; keep the other two
+    # healthy so the timeout is the only failure that can surface.
+    binance_client_mock.get_account.return_value = {"balances": []}
+    binance_client_mock.futures_account_balance.return_value = []
+    binance_client_mock.futures_coin_account_balance.return_value = []
+    getattr(binance_client_mock, method_name).side_effect = TimeoutError()
+
+    with pytest.raises(PlatformConnectionError, match="Binance request timed out"):
+        await adapter.fetch_balances()
+
+
 async def test_cancelled_startup_closes_client_created_by_sdk_factory(
     adapter: BinanceAdapter,
     binance_client_mock: AsyncMock,
