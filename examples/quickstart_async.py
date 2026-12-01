@@ -28,13 +28,6 @@ async def main() -> None:
         symbol="BTC",
         quote_currency="USDT",
         asset_class=ute.AssetClass.SPOT,
-        exchange=None,
-        currency=None,
-        expiry=None,
-        strike=None,
-        option_right=None,
-        multiplier=None,
-        broker_symbol_override=None,
     )
     spec = await engine.fetch_instrument_spec(btc)
     print(f"BTC/USDT: tick={spec.tick_size}, min_qty={spec.min_qty}")
@@ -50,7 +43,7 @@ async def main() -> None:
     result = await engine.place_order(order)
     print(f"Order placed: {result.client_order_id} — {result.status}")
 
-    positions = await engine.get_position_history()
+    positions = await engine.get_positions(btc)
     print(f"Positions: {len(positions)}")
 
     await engine.ashutdown()

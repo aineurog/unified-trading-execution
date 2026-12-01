@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+from decimal import Decimal
 
 import unified_trading_execution as ute
-from unified_trading_execution.bybit import BybitAdapter
+from unified_trading_execution.bybit import BybitAdapter, BybitConfig
 
 
 async def main() -> None:
@@ -24,9 +25,11 @@ async def main() -> None:
     event_bus.subscribe(ute.FillEvent, on_fill)
 
     adapter = BybitAdapter(
-        api_key=os.environ["BYBIT_API_KEY"],
-        api_secret=os.environ["BYBIT_API_SECRET"],
-        testnet=True,
+        BybitConfig(
+            api_key=os.environ["BYBIT_API_KEY"],
+            api_secret=os.environ["BYBIT_API_SECRET"],
+            testnet=True,
+        ),
         event_bus=event_bus,
     )
     await adapter.connect()
@@ -41,7 +44,7 @@ async def main() -> None:
         instrument=btc,
         order_type=ute.OrderType.MARKET,
         side=ute.OrderSide.BUY,
-        quantity=ute.Decimal("0.001"),
+        quantity=Decimal("0.001"),
         time_in_force=ute.TimeInForce.IOC,
     )
     result = await adapter.place_order(order)

@@ -49,7 +49,7 @@ positions, reconciliation, and history are all on the one object.
 > **`platform_symbol` is mandatory.** MT5 broker symbols have non-standard
 > suffixes (`EURUSD.m`, `EURUSDpro`, `EURUSD+`). You must tell the adapter the
 > exact broker symbol via `Instrument.platform_symbol`; the adapter never
-> guesses it. See [Instruments & `platform_symbol`](#instruments--platform_symbol).
+> guesses it. See [Instruments & `platform_symbol`](#instruments-platform_symbol).
 
 <table>
 <tr><th>Async</th><th>Sync</th></tr>

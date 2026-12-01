@@ -51,7 +51,7 @@ config = BybitConfig(
 | `demo` | `bool` | `False` | Uses the demo subdomain (`api-demo`) when `True` |
 | `margin_mode` | `MarginMode \| str` | `"cross"` | Account-wide margin mode, applied on every `connect()` |
 | `platform_name` | `str` | `"bybit"` | Human-readable label for logs and events |
-| `account_id` | `str` | `"bybit-account"` | Unique account label in logs, events, and the state store filename |
+| `account_id` | `str \| None` | `None` | Optional account label. When omitted, the adapter resolves the Bybit `uid` and uses it as the state store identity |
 | `instrument_spec_cache_ttl` | `float \| None` | `86400.0` | Seconds before a cached `InstrumentSpec` is re-fetched. `None` disables TTL-based expiry, relying solely on event-driven invalidation |
 
 ### Quickstart
@@ -81,6 +81,7 @@ async def main():
         symbol="BTC",
         quote_currency="USDT",
         asset_class=AssetClass.FUTURES,
+        multiplier=1,
     )
     await engine.fetch_instrument_spec(btc)
 

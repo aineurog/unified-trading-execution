@@ -42,7 +42,7 @@ def main() -> None:
     result = engine.place_order(order)
     print(f"Order placed: {result.client_order_id} — {result.status}")
 
-    positions = engine.get_position_history()
+    positions = engine.get_positions(btc)
     print(f"Positions: {len(positions)}")
 
     engine.shutdown()

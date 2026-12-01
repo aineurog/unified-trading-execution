@@ -4,17 +4,50 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "unified-trading-execution"
-version = "0.0.3"
-description = "A modular, plug-and-play order execution library for Python with adapters for Binance, Bybit, cTrader, Hyperliquid, Interactive Brokers and MetaTrader 5"
+version = "0.0.4"
+description = "A modular, plug and play order execution library for Python with adapters for Binance, Bybit, cTrader, Hyperliquid, Interactive Brokers and MetaTrader 5"
+readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "Apache-2.0"}
 authors = [
     {name = "Syed Qaisar Jalil"},
 ]
+keywords = [
+    "trading",
+    "order execution",
+    "orders",
+    "crypto",
+    "forex",
+    "binance",
+    "bybit",
+    "hyperliquid",
+    "interactive brokers",
+    "metatrader",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Office/Business :: Financial :: Investment",
+    "Typing :: Typed",
+]
 dependencies = [
     "aiosqlite>=0.20",
     "uuid7>=0.1",  # uuid.uuid7() backport for Python 3.11–3.13 (stdlib in 3.14+)
 ]
+
+[project.urls]
+Homepage = "https://github.com/aineurog/unified-trading-execution"
+Documentation = "https://unified-trading-execution.readthedocs.io/"
+Repository = "https://github.com/aineurog/unified-trading-execution"
+Issues = "https://github.com/aineurog/unified-trading-execution/issues"
+Changelog = "https://github.com/aineurog/unified-trading-execution/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 binance = [

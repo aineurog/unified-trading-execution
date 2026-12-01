@@ -1,45 +1,82 @@
 # Contributing to Unified Trading Execution
 
-## Getting Started
+## Getting started
 
 1. Clone the repository.
 2. Install uv (`curl -LsSf https://astral.sh/uv/install.sh | sh`).
-3. Run `uv sync` in the repository root to install all workspace packages and dev dependencies.
-4. Install pre-commit hooks: `uv run pre-commit install`.
+3. Run `uv sync` in the repository root. This installs every workspace package
+   and the development tools.
+4. Install the git hooks with `uv run pre-commit install`.
 
-## Project Structure
+## Project structure
 
-This is a uv workspace monorepo. See the [requirements document](unified-trading-execution-requirements.md) for the full architecture.
+This is a uv workspace monorepo.
 
-- `packages/core/` — Platform-agnostic types, dispatch, risk checks, state mirror, event bus.
-- `packages/adapter-bybit/` — Bybit platform adapter.
-- `packages/adapter-ctrader/` — cTrader platform adapter.
+- `packages/core/` — the published distribution, `unified-trading-execution`.
+  It contains the portable types, engine, risk chain, state mirror, event bus,
+  trailing subsystem, and the adapters under `unified_trading_execution/<venue>`.
+- `packages/adapter-*/` — local development harnesses for each adapter. They are
+  not uploaded to PyPI.
+- `docs/` and `mkdocs.yml` — the documentation site.
+- `examples/` — runnable example programs.
 
-## Development Workflow
+## Development workflow
 
 1. Create a branch for your work.
-2. Write code, tests pass (`uv run pytest`).
-3. Run linting: `uv run ruff check && uv run ruff format --check`.
-4. Run type checking: `uv run mypy`.
-5. Run layer enforcement: `uv run lint-imports`.
-6. Commit — pre-commit hooks will run automatically.
+2. Write code and tests.
+3. Run the checks:
 
-## Code Standards
+   ```bash
+   uv run pytest
+   uv run ruff check
+   uv run ruff format --check
+   uv run mypy
+   uv run lint-imports
+   ```
 
-- **Adapter as translator, not decision-maker**: platform-specific code does not contain business logic, retry policy, or risk decisions.
-- **Single source of truth**: any given piece of logic exists exactly once, in core.
-- **Fail loud**: never silently swallow errors or approximate unsupported features.
-- All public types are frozen `dataclass` with `slots=True` where possible.
-- All quantities and prices are `Decimal`, never `float`.
-- All timestamps are UTC with explicit `tzinfo`.
-- Core must never import from an adapter package (enforced by import-linter).
+4. Commit. The pre-commit hooks run linting and formatting automatically.
+
+## Code standards
+
+- **Adapter as translator, not decision maker.** Platform specific code contains
+  no business logic, retry policy, or risk decisions.
+- **Single source of truth.** Any given piece of logic exists exactly once, in
+  core.
+- **Fail loud.** Never silently swallow errors or approximate unsupported
+  features.
+- Public types are frozen dataclasses with `slots=True` where possible.
+- Quantities and prices are `Decimal`, never `float`.
+- All timestamps are UTC with a time zone.
+- Core never imports from an adapter package. Adapters never import each other.
+  Both rules are enforced by import contracts.
 
 ## Testing
 
-- Unit tests run against the public mock adapter — no real network calls.
-- Integration tests (in each adapter's `tests/<adapter>_integration/`) require sandbox/testnet credentials.
-- See `.env.example` for the required environment variables.
+- Unit tests run against the public mock adapter with no network access.
+- Integration tests live in each adapter's `tests/<adapter>_integration/` and
+  need sandbox or testnet credentials. See `.env.example` for the variables.
+
+## Documentation
+
+The site is built with MkDocs Material and mkdocstrings:
+
+```bash
+uv run mkdocs serve
+uv run mkdocs build --strict
+```
+
+When you change a public signature, update its docstring and the matching guide.
+Adapter classes, configs, and convenience engines are documented through their
+source docstrings and the platform guides.
+
+## Branch and commit style
+
+Keep commit messages plain and descriptive. Do not hyphenate compound words in
+commit messages or repository prose, and do not add agent attribution lines to
+commits.
 
 ## Questions
 
-Read the [requirements document](unified-trading-execution-requirements.md) first — it is the authoritative specification for every design decision in this project.
+Open an issue at https://github.com/aineurog/unified-trading-execution/issues.
+The documentation site at https://unified-trading-execution.readthedocs.io/
+covers the architecture and the public API.

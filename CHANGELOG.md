@@ -4,6 +4,35 @@ All notable changes to the Unified Trading Execution project are documented in
 this file. The format follows Keep a Changelog, and the project uses semantic
 versioning once it reaches a stable API.
 
+## [0.0.4] — 2026-12-01
+
+### Added
+
+- Documentation site built with MkDocs Material and published on Read the Docs.
+  It includes an installation guide, a quickstart for the async and sync APIs,
+  core concept pages, one guide per platform, worked examples, a FAQ, a
+  contribution guide, and an API reference generated from source docstrings.
+- Read the Docs build configuration and documentation requirements.
+- Public docstrings for the state mirror accessors, the history accessors, and
+  the engine properties, so the API reference documents them.
+
+### Changed
+
+- Package metadata now includes the project README, project URLs, classifiers,
+  and keywords, so the PyPI page links to the documentation and the source.
+- Version bumped to 0.0.4 across the workspace. PyPI metadata for 0.0.3 cannot
+  be edited, so a new release is required to publish the updated description.
+
+### Fixed
+
+- README and example snippets now construct adapters with their config
+  dataclass, import `Decimal` from the standard library, use the existing
+  `get_positions` accessor, and pass `multiplier` for futures instruments.
+- The Bybit and Hyperliquid guides now show perpetual futures with the required
+  `multiplier`, and the Bybit account id default is corrected.
+- cTrader is documented as in development with a status page instead of being
+  presented as a working adapter.
+
 ## [0.0.3] — 2026-12-01
 
 ### Added

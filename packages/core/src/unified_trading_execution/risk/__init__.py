@@ -305,18 +305,21 @@ def run_risk_checks(
     remaining_budget: int,
     config: RiskConfig | None = None,
 ) -> None:
-    """Run all five validators in order. Fail-fast — raises on first failure.
+    """Run all five validators in order. Fail fast; raise on the first failure.
 
     Args:
         order: The validated UnifiedOrder (client_order_id must be set).
         instrument_spec: Cached InstrumentSpec from the adapter, or None.
         reference_price: Current reference price, or None if unavailable.
         known_order_ids: Active and terminal client_order_ids to check for duplicates.
-        remaining_budget: Tracked remaining calls in the current rate-limit window.
+        remaining_budget: Tracked remaining calls in the current rate limit window.
         config: Threshold configuration (uses defaults when None).
 
     Raises:
-        InvalidSymbolError, DuplicateOrderIdError, RateLimitError
+        InvalidSymbolError: When the instrument is unknown or a size or price
+            bound fails.
+        DuplicateOrderIdError: When the client order id is already in use.
+        RateLimitError: When the call budget is exhausted.
     """
     cfg = config or RiskConfig()
 

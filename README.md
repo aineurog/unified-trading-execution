@@ -1,57 +1,72 @@
 # Unified Trading Execution
 
-A modular, plug-and-play order execution library for Python, providing a single consistent interface for placing, managing, and tracking orders across multiple trading platforms — crypto exchanges, retail/institutional brokers, and additional platforms across all asset classes.
+A modular, plug and play order execution library for Python. It provides one
+consistent interface for placing, modifying, and tracking orders across crypto
+exchanges and traditional brokers, so your trading code targets canonical types
+instead of a specific venue.
 
-```python
-import unified_trading_execution as ute
-from unified_trading_execution.bybit import BybitAdapter
-```
+- **One interface, many venues.** An adapter translates each platform into a
+  small set of canonical types.
+- **State you can trust.** A local mirror of orders, positions, and balances is
+  reconciled against the venue, and drift is corrected.
+- **Safety before dispatch.** Every order passes an ordered risk chain, and a
+  halt state machine blocks new exposure when reconciliation finds a mismatch.
+- **Observability built in.** A typed event bus, an audit trail, and history
+  accessors let you observe and reconstruct what happened.
+- **Trailing stops.** Native venue trailing or engine managed synthetic
+  trailing, behind one API.
+- **Async and sync.** `Engine` is asynchronous. `SyncEngine` is a blocking
+  facade over the same code.
 
-## Status
+## Supported platforms
 
-**v1 in development.** Two generations planned:
-- **v1** — open-source core with Bybit and cTrader adapters.
-- **v2** — additional adapters (MT5, IBKR) and feature modules, built strictly on top of v1's interfaces.
+| Platform | Products | Install extra |
+| --- | --- | --- |
+| Binance | Spot, USDⓈ-M Futures, COIN-M Futures | `binance` |
+| Bybit | Spot, linear and inverse perpetuals | `bybit` |
+| Hyperliquid | Perpetuals | `hyperliquid` |
+| Interactive Brokers | Stocks, options, futures | `ibkr` |
+| MetaTrader 5 | Forex, CFDs (Windows only) | `metatrader` |
+| cTrader | In development | `ctrader` |
 
 ## Installation
 
+Python 3.11 or newer is required.
+
 ```bash
-# Core only (types, engine, risk checks, state mirror)
+# Core only: types, engine, risk checks, state mirror
 pip install unified-trading-execution
 
-# Core plus a platform adapter and its vendor SDK
+# Core plus one adapter
 pip install "unified-trading-execution[binance]"
 pip install "unified-trading-execution[bybit]"
-pip install "unified-trading-execution[ctrader]"
 pip install "unified-trading-execution[hyperliquid]"
 pip install "unified-trading-execution[ibkr]"
-
-# MetaTrader 5 (Windows)
-pip install "unified-trading-execution[metatrader]"
+pip install "unified-trading-execution[metatrader]"   # Windows only
 
 # Every adapter
 pip install "unified-trading-execution[all]"
 ```
 
-Adapter modules import their vendor SDK when loaded, so install the matching
-extra (or the vendor package yourself) before importing them. cTrader has no
-vendor SDK dependency.
-
-Requires Python 3.11+.
+Each adapter extra installs the vendor SDK that adapter needs. Importing an
+adapter whose SDK is missing raises the vendor's `ImportError`.
 
 ## Quickstart (async)
 
 ```python
 import asyncio
+from decimal import Decimal
+
 import unified_trading_execution as ute
-from unified_trading_execution.bybit import BybitAdapter
+from unified_trading_execution.bybit import BybitAdapter, BybitConfig
 
 
-async def main():
-    # State store is backed by SQLite by default
+async def main() -> None:
     engine = ute.Engine(
-        adapter=BybitAdapter(api_key="...", api_secret="...", testnet=True),
-        state_store=ute.SQLiteStateStore("path/to/store.db"),
+        adapter=BybitAdapter(
+            BybitConfig(api_key="...", api_secret="...", testnet=True)
+        ),
+        state_store=ute.SQLiteStateStore("./ute_data/bybit_testnet.db"),
     )
     await engine.connect()
 
@@ -60,18 +75,17 @@ async def main():
         quote_currency="USDT",
         asset_class=ute.AssetClass.SPOT,
     )
-    await engine.fetch_instrument_spec(btc)
 
-    order = ute.UnifiedOrder(
-        instrument=btc,
-        order_type=ute.OrderType.LIMIT,
-        side=ute.OrderSide.BUY,
-        quantity=ute.Decimal("0.001"),
-        price=ute.Decimal("50000"),
-        time_in_force=ute.TimeInForce.GTC,
+    result = await engine.place_order(
+        ute.UnifiedOrder(
+            instrument=btc,
+            order_type=ute.OrderType.MARKET,
+            side=ute.OrderSide.BUY,
+            quantity=Decimal("0.001"),
+            time_in_force=ute.TimeInForce.IOC,
+        )
     )
-    result = await engine.place_order(order)
-    print(f"Order {result.client_order_id}: {result.status}")
+    print(f"{result.client_order_id}: {result.status}")
 
     await engine.ashutdown()
 
@@ -82,12 +96,16 @@ asyncio.run(main())
 ## Quickstart (sync)
 
 ```python
+from decimal import Decimal
+
 import unified_trading_execution as ute
-from unified_trading_execution.bybit import BybitAdapter
+from unified_trading_execution.bybit import BybitAdapter, BybitConfig
 
 engine = ute.SyncEngine(
-    adapter=BybitAdapter(api_key="...", api_secret="...", testnet=True),
-    state_store=ute.SQLiteStateStore("path/to/store.db"),
+    adapter=BybitAdapter(
+        BybitConfig(api_key="...", api_secret="...", testnet=True)
+    ),
+    state_store=ute.SQLiteStateStore("./ute_data/bybit_testnet.db"),
 )
 engine.connect()
 
@@ -96,25 +114,50 @@ btc = ute.Instrument(
     quote_currency="USDT",
     asset_class=ute.AssetClass.SPOT,
 )
-engine.fetch_instrument_spec(btc)
 
-order = ute.UnifiedOrder(
-    instrument=btc,
-    order_type=ute.OrderType.LIMIT,
-    side=ute.OrderSide.BUY,
-    quantity=ute.Decimal("0.001"),
-    price=ute.Decimal("50000"),
-    time_in_force=ute.TimeInForce.GTC,
+result = engine.place_order(
+    ute.UnifiedOrder(
+        instrument=btc,
+        order_type=ute.OrderType.MARKET,
+        side=ute.OrderSide.BUY,
+        quantity=Decimal("0.001"),
+        time_in_force=ute.TimeInForce.IOC,
+    )
 )
-result = engine.place_order(order)
-print(f"Order {result.client_order_id}: {result.status}")
+print(f"{result.client_order_id}: {result.status}")
 
 engine.shutdown()
 ```
 
+Use testnet credentials first and confirm order and position behaviour before
+pointing at live funds.
+
 ## Documentation
 
-Full documentation at [docs site] — installation, core concepts, platform guides, API reference.
+The full documentation is at
+**https://unified-trading-execution.readthedocs.io/** and covers:
+
+- Installation and the unified import namespace.
+- A quickstart for the async and sync APIs.
+- Core concepts: instruments and orders, the adapter interface, the state mirror
+  and reconciliation, risk checks and halts, the event bus, trailing stops, and
+  history.
+- One guide per platform.
+- Worked examples.
+- An API reference generated from source docstrings.
+- A FAQ and a contribution guide.
+
+## Development
+
+The repository is a uv workspace. Install every package and the development
+tools with:
+
+```bash
+uv sync
+```
+
+Run the checks with `uv run pytest`, `uv run ruff check`, `uv run mypy`, and
+`uv run lint-imports`. See `CONTRIBUTING.md` for details.
 
 ## License
 

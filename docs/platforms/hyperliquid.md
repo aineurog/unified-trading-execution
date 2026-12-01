@@ -80,6 +80,7 @@ async def main():
         symbol="BTC",
         quote_currency="USDC",
         asset_class=AssetClass.FUTURES,
+        multiplier=1,
     )
     await engine.fetch_instrument_spec(btc)
 

@@ -1268,12 +1268,40 @@ class Engine:
     # ── State mirror access ────────────────────────────────────────
 
     async def get_positions(self, instrument: Instrument) -> list[Position]:
+        """Return every open position leg for an instrument from the local mirror.
+
+        A hedging account yields one entry per leg, each with its own
+        ``position_id``.  A netted account yields a single entry.  Use
+        :meth:`get_net_position` when you want one netted value.
+
+        Args:
+            instrument: The instrument to read.
+
+        Returns:
+            The open legs for the instrument; an empty list when flat.
+        """
         return await self._store.get_positions(instrument)
 
     async def get_net_position(self, instrument: Instrument) -> Position | None:
+        """Return the netted open position for an instrument, or ``None`` when flat.
+
+        Args:
+            instrument: The instrument to read.
+
+        Returns:
+            The netted leg, or ``None`` when there is no open position.
+        """
         return await self._store.get_net_position(instrument)
 
     async def get_balance(self, currency: str) -> Balance | None:
+        """Return the current balance for a currency from the local mirror.
+
+        Args:
+            currency: The currency to read, for example ``"USDT"``.
+
+        Returns:
+            The balance, or ``None`` when the currency is unknown.
+        """
         return await self._store.get_balance(currency)
 
     # ── History accessors ──────────────────────────────────────────
@@ -1284,6 +1312,16 @@ class Engine:
         start: datetime | None = None,
         end: datetime | None = None,
     ) -> list[OrderRecord]:
+        """Return persisted order lifecycle records, newest activity last.
+
+        Args:
+            instrument: Restrict to one instrument when set.
+            start: Lower bound on the record time; ``None`` for no bound.
+            end: Upper bound on the record time; ``None`` for no bound.
+
+        Returns:
+            Matching order records from the state store.
+        """
         return await self._store.query_orders(
             instrument=instrument,
             start=start,
@@ -1297,6 +1335,17 @@ class Engine:
         start: datetime | None = None,
         end: datetime | None = None,
     ) -> list[FillRecord]:
+        """Return persisted fills, optionally scoped to an instrument or leg.
+
+        Args:
+            instrument: Restrict to one instrument when set.
+            position_id: Restrict to one position leg when set.
+            start: Lower bound on the fill time; ``None`` for no bound.
+            end: Upper bound on the fill time; ``None`` for no bound.
+
+        Returns:
+            Matching fill records from the state store.
+        """
         return await self._store.query_fills(
             instrument=instrument,
             position_id=position_id,
@@ -1310,6 +1359,16 @@ class Engine:
         start: datetime | None = None,
         end: datetime | None = None,
     ) -> list[Balance]:
+        """Return persisted balance snapshots over time.
+
+        Args:
+            currency: Restrict to one currency when set.
+            start: Lower bound on the snapshot time; ``None`` for no bound.
+            end: Upper bound on the snapshot time; ``None`` for no bound.
+
+        Returns:
+            Matching balance snapshots from the state store.
+        """
         return await self._store.query_balances(
             currency=currency,
             start=start,
@@ -1321,6 +1380,18 @@ class Engine:
         start: datetime | None = None,
         end: datetime | None = None,
     ) -> list[ReconciliationEvent]:
+        """Return the audit record of every reconciliation pass.
+
+        Each record carries the mismatches found and the pass duration.  An
+        empty mismatch tuple means the pass was clean.
+
+        Args:
+            start: Lower bound on the pass time; ``None`` for no bound.
+            end: Upper bound on the pass time; ``None`` for no bound.
+
+        Returns:
+            Matching reconciliation records from the state store.
+        """
         return await self._store.query_reconciliation_events(
             start=start,
             end=end,
@@ -1331,6 +1402,15 @@ class Engine:
         start: datetime | None = None,
         end: datetime | None = None,
     ) -> list[HaltEvent]:
+        """Return the audit record of every halt entry and clear.
+
+        Args:
+            start: Lower bound on the event time; ``None`` for no bound.
+            end: Upper bound on the event time; ``None`` for no bound.
+
+        Returns:
+            Matching halt records from the state store.
+        """
         return await self._store.query_halt_events(
             start=start,
             end=end,
@@ -1341,6 +1421,15 @@ class Engine:
         start: datetime | None = None,
         end: datetime | None = None,
     ) -> list[AuditEvent]:
+        """Return the audit record of order placed, modified, and cancelled events.
+
+        Args:
+            start: Lower bound on the event time; ``None`` for no bound.
+            end: Upper bound on the event time; ``None`` for no bound.
+
+        Returns:
+            Matching audit records from the state store.
+        """
         return await self._store.query_audit_events(
             start=start,
             end=end,
@@ -1350,6 +1439,11 @@ class Engine:
 
     @property
     def event_bus(self) -> EventBus:
+        """The bus adapters and the engine publish events on.
+
+        Subscribe to typed events here.  The engine attaches this bus to the
+        adapter during construction, so every translated event flows through it.
+        """
         return self._event_bus
 
     @property
@@ -1381,14 +1475,21 @@ class Engine:
 
     @property
     def adapter(self) -> Adapter:
+        """The platform adapter this engine drives."""
         return self._adapter
 
     @property
     def halt_machine(self) -> HaltStateMachine:
+        """The halt state machine that gates new exposure.
+
+        Use it for read only queries such as ``is_halted``; enter or clear
+        halts through reconciliation and :meth:`clear_halt`.
+        """
         return self._halt_machine
 
     @property
     def risk_config(self) -> RiskConfig:
+        """The risk thresholds this engine applies before dispatch."""
         return self._risk_config
 
     @property
