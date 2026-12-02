@@ -9,6 +9,7 @@
   <a href="https://pypi.org/project/unified-trading-execution/"><img alt="Python versions" src="https://img.shields.io/pypi/pyversions/unified-trading-execution.svg"></a>
   <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/License-Apache_2.0-blue.svg"></a>
   <a href="https://github.com/aineurog/unified-trading-execution/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/aineurog/unified-trading-execution/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="https://unified-trading-execution.readthedocs.io/"><img alt="Documentation" src="https://readthedocs.org/projects/unified-trading-execution/badge/?version=latest"></a>
 </p>
 
 A modular, plug and play order execution library for Python. It provides one
@@ -145,7 +146,9 @@ pointing at live funds.
 
 ## Documentation
 
-Full documentation lives in [docs/](docs/index.md) and covers:
+Full documentation is hosted at
+**[unified-trading-execution.readthedocs.io](https://unified-trading-execution.readthedocs.io/)**.
+It covers:
 
 - Installation and the unified import namespace.
 - A quickstart for the async and sync APIs.
