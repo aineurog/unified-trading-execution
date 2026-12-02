@@ -4,6 +4,77 @@ All notable changes to the Unified Trading Execution project are documented in
 this file. The format follows Keep a Changelog, and the project uses semantic
 versioning once it reaches a stable API.
 
+## [Unreleased]
+
+### Added
+
+- CCXT adapter breadth tier, shipped inside the core distribution behind a
+  `ccxt` extra. The extra pins `ccxt==4.5.95`, and `all` includes it. A plain
+  core install imports the adapter package without loading the vendor SDK.
+- An exact profile allowlist with default deny. A client is constructed only
+  for a reviewed profile; unknown, denied, suspended, stale, excluded, and
+  native covered tuples are rejected before a vendor client is built.
+- First slice for Kraken spot: market, limit, stop, and stop limit orders;
+  client order ID round trip; instrument metadata; balances; open orders;
+  fills; submission recovery; ticker and candle reads; and string based numeric
+  fidelity.
+- Second reviewed profile for OKX linear swaps in the demo environment, net
+  account mode, recorded as `mock_tested`. Trigger orders route through the algo
+  endpoint with an algo client order id; open orders page with the venue `after`
+  cursor; recovery honours the seven day history window; and a fired trigger
+  joins its fill through `linkedAlgoOrd`. Evidence lives at
+  `packages/adapter-ccxt/certifications/okx-swap-linear.md`.
+- A capability matrix that enables a feature only when the profile certifies
+  it and the implementation serves it. Denied and stale profiles enable
+  nothing, and no feature is inferred from CCXT `has` flags.
+- A read only probe that reports market resolution, balances, positions, open
+  orders, fills, and client ID evidence. It never writes, never places orders,
+  and reports failures by exception type only.
+- Private streams behind `STREAMS` evidence. A profile that certifies them
+  builds the client from `ccxt.pro` and supervises order, fill, balance, and
+  position watches with per identity dedup, capped reconnect backoff, and a
+  REST gap repair before the stream is announced as current. A profile without
+  that evidence stays on REST and reports streams as unavailable; there is no
+  silent polling fallback.
+- CCXT error mapping into the core hierarchy, rate limit provenance tiers, and
+  a test harness at `packages/adapter-ccxt`.
+- A catalog inventory in `packages/adapter-ccxt/certifications/README.md` that
+  classifies every exchange id in the pinned CCXT release, names the native
+  covered tuples, and records the batch selection rules. Regression tests in
+  `test_catalog_default_deny.py` prove that only the explicitly reviewed profile
+  is enabled after a catalog addition or a version change that marks evidence
+  stale.
+- An operator run demo conformance harness at
+  `packages/adapter-ccxt/conformance/okx_swap_linear_demo.py`. It is read only
+  by default and, with `--execute`, places, reads back, recovers, and cancels an
+  OKX demo regular limit order and trigger order. Credentials are read from the
+  environment and never printed.
+
+### Changed
+
+- The README, installation guide, platform index, and MkDocs navigation now
+  cover the `ccxt` extra. A new CCXT guide documents configuration, the profile
+  model, capability reporting, the probe, and the upgrade procedure.
+
+### Notes
+
+- No shipped CCXT profile is enabled for live funds. Kraken spot is a
+  `candidate`, so the adapter refuses to connect with the default registry
+  until review promotes it. Kraken advertises no sandbox or demo environment
+  at the pinned CCXT release, so promotion needs a documented live test with
+  minimal funds or a substitute venue.
+- OKX linear swaps are usable in the demo environment, in net account mode
+  only, at `mock_tested`. They have not been validated against the venue, so
+  promotion to `sandbox_validated` and `certified` still needs a recorded demo
+  run.
+- Position protection and native position scoped trailing are explicitly
+  unsupported. Calls raise `NotImplementedError` instead of reporting a false
+  absence. Synthetic trailing is unavailable because it needs position
+  protection.
+- Private streams are implemented but no shipped profile certifies `STREAMS`,
+  so they are unavailable in the default allowlist until the first profile is
+  validated against a venue.
+
 ## [0.0.4] — 2026-12-01
 
 ### Added

@@ -44,7 +44,13 @@ from unified_trading_execution.types.enums import (
     TimeInForce,
 )
 from unified_trading_execution.types.instrument import Instrument
-from unified_trading_execution.types.order import FillRecord, OrderRecord, TpSlAttachment
+from unified_trading_execution.types.order import (
+    FillRecord,
+    OrderRecord,
+    OrderSubmissionIntent,
+    OrderSubmissionState,
+    TpSlAttachment,
+)
 from unified_trading_execution.types.position import Balance, Position
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
@@ -123,6 +129,41 @@ def _deserialise_instrument(d: dict[str, Any]) -> Instrument:
 
 def _serialise_decimal_list(items: list[Decimal]) -> str:
     return json.dumps([str(x) for x in items])
+
+
+def _attachment_from_columns(trigger: str | None, limit: str | None) -> TpSlAttachment | None:
+    if not trigger:
+        return None
+    return TpSlAttachment(
+        trigger_price=Decimal(trigger),
+        limit_price=Decimal(limit) if limit else None,
+    )
+
+
+def _intent_from_row(row: aiosqlite.Row) -> OrderSubmissionIntent:
+    d = dict(row)
+    return OrderSubmissionIntent(
+        client_order_id=d["client_order_id"],
+        correlation_id=d["correlation_id"],
+        instrument=_deserialise_instrument(d),
+        order_type=OrderType(d["order_type"]),
+        side=OrderSide(d["side"]),
+        quantity=Decimal(d["quantity"]),
+        time_in_force=TimeInForce(d["time_in_force"]),
+        price=Decimal(d["price"]) if d["price"] else None,
+        stop_price=Decimal(d["stop_price"]) if d["stop_price"] else None,
+        reduce_only=bool(d["reduce_only"]),
+        client_tag=d["client_tag"],
+        take_profit=_attachment_from_columns(d["take_profit_trigger"], d["take_profit_limit"]),
+        stop_loss=_attachment_from_columns(d["stop_loss_trigger"], d["stop_loss_limit"]),
+        expire_at=datetime.fromisoformat(d["expire_at"]) if d["expire_at"] else None,
+        state=OrderSubmissionState(d["state"]),
+        submitted_at=datetime.fromisoformat(d["submitted_at"]),
+        updated_at=datetime.fromisoformat(d["updated_at"]),
+        platform_order_id=d["platform_order_id"],
+        venue_namespace=d["venue_namespace"],
+        detail=d["detail"],
+    )
 
 
 # ============================================================
@@ -416,6 +457,30 @@ class StateStore(ABC):
     async def get_balance(self, currency: str) -> Balance | None: ...
     @abstractmethod
     async def get_order(self, client_order_id: str) -> OrderRecord | None: ...
+
+    async def upsert_order_submission_intent(self, intent: OrderSubmissionIntent) -> None:
+        """Persist one submission intent (insert or full replace).
+
+        Concrete default is a no-op; SQLite overrides this so intents survive a
+        crash and can be resolved after restart.
+        """
+        return None
+
+    async def get_order_submission_intent(
+        self, client_order_id: str
+    ) -> OrderSubmissionIntent | None:
+        """Read one submission intent by client order ID.
+
+        Concrete default returns None (no intent persistence).
+        """
+        return None
+
+    async def get_unresolved_order_submission_intents(self) -> list[OrderSubmissionIntent]:
+        """Return intents that are not yet resolved or definitively rejected.
+
+        Concrete default returns an empty list (no intent persistence).
+        """
+        return []
 
     async def query_open_orders(self, *, limit: int = 1000) -> list[OrderRecord]:
         """Return orders currently live on the platform (PENDING/OPEN/PARTIALLY_FILLED).
@@ -1243,6 +1308,89 @@ class SQLiteStateStore(StateStore):
             if row is None:
                 return None
             return self._row_to_order_record(row)
+
+    # ---- Order submission intents ----
+
+    async def upsert_order_submission_intent(self, intent: OrderSubmissionIntent) -> None:
+        i = _serialise_instrument(intent.instrument)
+        async with self._write_lock:
+            await self.conn.execute(
+                """INSERT OR REPLACE INTO order_submission_intents
+                   (client_order_id, correlation_id,
+                    symbol, quote_currency, asset_class, exchange, currency, expiry,
+                    strike, option_right, multiplier, platform_symbol,
+                    order_type, side, quantity, time_in_force, price, stop_price,
+                    reduce_only, client_tag,
+                    take_profit_trigger, take_profit_limit,
+                    stop_loss_trigger, stop_loss_limit,
+                    expire_at, platform_order_id, venue_namespace,
+                    state, detail, submitted_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    intent.client_order_id,
+                    intent.correlation_id,
+                    i["symbol"],
+                    i["quote_currency"],
+                    i["asset_class"],
+                    i["exchange"],
+                    i["currency"],
+                    i["expiry"],
+                    i["strike"],
+                    i["option_right"],
+                    i["multiplier"],
+                    i["platform_symbol"],
+                    intent.order_type.value,
+                    intent.side.value,
+                    str(intent.quantity),
+                    intent.time_in_force.value,
+                    str(intent.price) if intent.price else None,
+                    str(intent.stop_price) if intent.stop_price else None,
+                    1 if intent.reduce_only else 0,
+                    intent.client_tag,
+                    str(intent.take_profit.trigger_price) if intent.take_profit else None,
+                    str(intent.take_profit.limit_price)
+                    if intent.take_profit and intent.take_profit.limit_price
+                    else None,
+                    str(intent.stop_loss.trigger_price) if intent.stop_loss else None,
+                    str(intent.stop_loss.limit_price)
+                    if intent.stop_loss and intent.stop_loss.limit_price
+                    else None,
+                    intent.expire_at.isoformat() if intent.expire_at else None,
+                    intent.platform_order_id,
+                    intent.venue_namespace,
+                    intent.state.value,
+                    intent.detail,
+                    intent.submitted_at.isoformat(),
+                    intent.updated_at.isoformat(),
+                ),
+            )
+
+    async def get_order_submission_intent(
+        self, client_order_id: str
+    ) -> OrderSubmissionIntent | None:
+        async with self._write_lock:
+            cursor = await self.conn.execute(
+                "SELECT * FROM order_submission_intents WHERE client_order_id=?",
+                (client_order_id,),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                return None
+            return _intent_from_row(row)
+
+    async def get_unresolved_order_submission_intents(self) -> list[OrderSubmissionIntent]:
+        unresolved = (
+            OrderSubmissionState.PREPARED.value,
+            OrderSubmissionState.DISPATCHED.value,
+            OrderSubmissionState.UNKNOWN.value,
+        )
+        async with self._write_lock:
+            cursor = await self.conn.execute(
+                """SELECT * FROM order_submission_intents
+                   WHERE state IN (?,?,?) ORDER BY submitted_at""",
+                unresolved,
+            )
+            return [_intent_from_row(row) for row in await cursor.fetchall()]
 
     # ---- Adapter config (key/value, Section 2.1) ----
 

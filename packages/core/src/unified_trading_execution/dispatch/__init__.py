@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timezone
 from decimal import Decimal
 
@@ -35,6 +36,8 @@ from unified_trading_execution.types.order import (
     OrderModification,
     OrderRecord,
     OrderResult,
+    OrderSubmissionIntent,
+    OrderSubmissionState,
     UnifiedOrder,
 )
 
@@ -47,6 +50,28 @@ def _new_id() -> str:
 
 def _utcnow() -> datetime:
     return datetime.now(tz=UTC)
+
+
+async def _transition_intent(
+    state_store: StateStore,
+    intent: OrderSubmissionIntent,
+    state: OrderSubmissionState,
+    *,
+    detail: str | None = None,
+    platform_order_id: str | None = None,
+) -> OrderSubmissionIntent:
+    """Advance one submission intent and persist the new state."""
+    updated = replace(
+        intent,
+        state=state,
+        updated_at=_utcnow(),
+        detail=detail if detail is not None else intent.detail,
+        platform_order_id=(
+            platform_order_id if platform_order_id is not None else intent.platform_order_id
+        ),
+    )
+    await state_store.upsert_order_submission_intent(updated)
+    return updated
 
 
 # ── place order ────────────────────────────────────────────────────
@@ -80,8 +105,10 @@ async def dispatch_place_order(
         )
 
     # -- 1. Generate IDs --------------------------------------------
-    if order.client_order_id is None:
-        order.client_order_id = _new_id()
+    client_order_id = order.client_order_id
+    if client_order_id is None:
+        client_order_id = _new_id()
+        order.client_order_id = client_order_id
     correlation_id = _new_id()
 
     # -- 2. Risk-check chain (Section 7) ----------------------------
@@ -102,10 +129,39 @@ async def dispatch_place_order(
             f"Cannot place order for {order.instrument.symbol}: instrument or account is halted"
         )
 
-    # -- 4. Delegate to adapter -------------------------------------
-    result = await adapter.place_order(order)
+    # -- 4. Persist the submission intent before the venue call -----
+    # A crash after this point leaves enough evidence to resolve the
+    # submission after restart.  Persistence failure aborts before submission.
+    intent = OrderSubmissionIntent.from_order(
+        order,
+        client_order_id=client_order_id,
+        correlation_id=correlation_id,
+        submitted_at=_utcnow(),
+    )
+    await state_store.upsert_order_submission_intent(intent)
+    dispatched = await _transition_intent(state_store, intent, OrderSubmissionState.DISPATCHED)
 
-    # -- 5. Persist to state store ----------------------------------
+    # -- 5. Delegate to adapter -------------------------------------
+    try:
+        result = await adapter.place_order(order)
+    except TimeoutError:
+        await _transition_intent(
+            state_store,
+            dispatched,
+            OrderSubmissionState.UNKNOWN,
+            detail="adapter call timed out; venue outcome unproven",
+        )
+        raise
+    except Exception as exc:
+        await _transition_intent(
+            state_store,
+            dispatched,
+            OrderSubmissionState.REJECTED,
+            detail=f"{type(exc).__name__}: {exc}",
+        )
+        raise
+
+    # -- 6. Persist to state store ----------------------------------
     record = OrderRecord(
         instrument=order.instrument,
         order_type=order.order_type,
@@ -129,8 +185,14 @@ async def dispatch_place_order(
         expire_at=order.expire_at,
     )
     await state_store.upsert_order(record)
+    await _transition_intent(
+        state_store,
+        dispatched,
+        OrderSubmissionState.RESOLVED,
+        platform_order_id=result.platform_order_id,
+    )
 
-    # -- 6. Publish event -------------------------------------------
+    # -- 7. Publish event -------------------------------------------
     event = OrderPlacedEvent(
         event_id=_new_id(),
         timestamp=_utcnow(),
@@ -141,7 +203,7 @@ async def dispatch_place_order(
     )
     event_bus.publish(event)
 
-    # -- 7. Write audit event (after publish — Section 17.12) ------
+    # -- 8. Write audit event (after publish — Section 17.12) ------
     await state_store.write_audit_event(
         AuditEvent(
             event_id=_new_id(),

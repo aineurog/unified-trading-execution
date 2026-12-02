@@ -52,13 +52,40 @@ Halting is an explicit state machine, not a passive wait. A halt moves
 
 ### When it engages
 
-Only reconciliation mismatches trigger a halt:
+Two kinds of evidence trigger a halt:
 
-- A **position quantity mismatch** halts the affected instrument.
-- A **balance mismatch** halts the account wide.
+- A reconciliation **position quantity mismatch** halts the affected instrument.
+- A reconciliation **balance mismatch** halts the account wide.
+- An **unresolved order submission** halts the affected instrument. This happens
+  when an order request fails ambiguously, typically a timeout, and the
+  recovery lookup can neither find the order nor certify that the venue never
+  received it. Retrying blindly could double the position, so the order is
+  treated as possibly live.
 
 Orphan orders and partial fill discrepancies are corrected without halting,
 because they are order level artefacts, not evidence that account state drifted.
+
+### Unresolved submissions
+
+Every order request persists a durable submission intent with its generated
+client order ID before the adapter is called. When the outcome is unknown, the
+engine asks the adapter to resolve the intent, on the spot and again after a
+restart or on every reconciliation pass:
+
+- **Found** — the order landed. The engine persists the order and returns it.
+- **Authoritatively absent** — the venue confirms it never received the order.
+  No halt is entered and the original timeout propagates, so a retry is safe.
+- **Indeterminate** — the evidence is incomplete. The instrument is halted with
+  reason `unresolved_order_submission` and the call raises
+  `OrderSubmissionUnresolvedError`.
+
+An intent that was persisted but never dispatched (a crash before the adapter
+call) is resolved without a halt, because no request could have left.
+
+Reduce only and closing orders remain allowed during this halt, so it can never
+trap you in a position. A clean reconciliation does not clear it: only evidence
+that the submission itself resolved does. In `AUTOMATIC` mode that resolution
+clears the halt; in `MANUAL` mode clear it with `engine.clear_halt`.
 
 ### What a halt blocks
 
@@ -87,8 +114,8 @@ A mismatch must never trap you in a position you cannot exit.
 | `clear_mode` | `AUTOMATIC` | Whether a clean reconciliation clears the halt, or an explicit call is required. |
 
 In `AUTOMATIC` mode, the next reconciliation that confirms the mismatch is
-resolved clears the halt. In `MANUAL` mode, a clean reconciliation does not
-clear it; your application must observe the halt and call:
+resolved clears the halt, and a resolved order submission clears its own halt.
+In `MANUAL` mode, neither does; your application must observe the halt and call:
 
 ```python
 await engine.clear_halt("instrument", instrument)   # or ("account", None)

@@ -1,0 +1,461 @@
+"""OKX linear swap demo conformance pass.
+
+This is a manual, operator run harness for the ``okx/swap/linear/demo`` profile.
+It reads credentials from the environment and never prints them:
+
+    OKX_DEMO_API_KEY
+    OKX_DEMO_API_SECRET
+    OKX_DEMO_PASSPHRASE
+
+The account must be in net position mode, which is the only mode the profile
+permits. Read only by default. Pass ``--execute`` to place and cancel orders;
+add ``--market-order`` to place a small market order so a fill can be joined.
+
+Every step prints one ``PASS``, ``FAIL``, or ``SKIP`` line. The exit code is
+non zero when any check fails. Resting orders are cancelled on exit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import sys
+import uuid
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from unified_trading_execution.ccxt import CcxtAdapter, CcxtConfig, CcxtEnvironment
+from unified_trading_execution.ccxt.markets import instrument_from_market
+from unified_trading_execution.ccxt.probe import probe_ccxt
+from unified_trading_execution.ccxt.profiles import CcxtMarketType
+from unified_trading_execution.types.enums import OrderSide, OrderStatus, OrderType, TimeInForce
+from unified_trading_execution.types.instrument import Instrument
+from unified_trading_execution.types.order import (
+    OrderRecoveryContext,
+    OrderResolutionKind,
+    OrderResult,
+    OrderSubmissionIntent,
+    UnifiedOrder,
+)
+
+_CREDENTIALS = ("OKX_DEMO_API_KEY", "OKX_DEMO_API_SECRET", "OKX_DEMO_PASSPHRASE")
+_PREFERRED_SYMBOLS = (
+    "DOGE/USDT:USDT",
+    "XRP/USDT:USDT",
+    "TRX/USDT:USDT",
+    "ADA/USDT:USDT",
+    "SOL/USDT:USDT",
+    "BTC/USDT:USDT",
+)
+
+
+class Report:
+    """Collect pass, fail, and skip lines and the process exit code."""
+
+    def __init__(self) -> None:
+        self.failures = 0
+
+    def check(self, name: str, passed: bool, detail: str) -> None:
+        label = "PASS" if passed else "FAIL"
+        if not passed:
+            self.failures += 1
+        print(f"{label} {name}: {detail}")
+
+    def skip(self, name: str, detail: str) -> None:
+        print(f"SKIP {name}: {detail}")
+
+    def info(self, name: str, detail: str) -> None:
+        print(f"INFO {name}: {detail}")
+
+    @property
+    def exit_code(self) -> int:
+        return 1 if self.failures else 0
+
+
+def _error(exc: BaseException) -> str:
+    text = str(exc).strip().replace("\n", " ")
+    if len(text) > 300:
+        text = text[:297] + "..."
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
+def _load_config(report: Report) -> CcxtConfig | None:
+    missing = [name for name in _CREDENTIALS if not os.environ.get(name, "").strip()]
+    if missing:
+        report.check("credentials", False, f"missing environment variables: {', '.join(missing)}")
+        return None
+    return CcxtConfig(
+        exchange_id="okx",
+        market_type=CcxtMarketType.SWAP,
+        subtype="linear",
+        environment=CcxtEnvironment.DEMO,
+        api_key=os.environ["OKX_DEMO_API_KEY"],
+        api_secret=os.environ["OKX_DEMO_API_SECRET"],
+        password=os.environ["OKX_DEMO_PASSPHRASE"],
+        account_mode="net",
+    )
+
+
+def _market_candidates(client: Any) -> list[dict[str, Any]]:
+    markets = getattr(client, "markets", {})
+    candidates: list[dict[str, Any]] = []
+    for market in markets.values():
+        if not isinstance(market, dict):
+            continue
+        if market.get("type") != "swap" or market.get("linear") is not True:
+            continue
+        if market.get("active") is False:
+            continue
+        size = market.get("contractSize")
+        if size is None:
+            continue
+        try:
+            parsed = Decimal(str(size))
+        except InvalidOperation:
+            continue
+        if parsed <= 0 or parsed != parsed.to_integral_value():
+            continue
+        candidates.append(market)
+    return candidates
+
+
+async def _select_instrument(
+    adapter: CcxtAdapter, override: str | None, report: Report
+) -> Instrument | None:
+    client = adapter._require_client()
+    if override:
+        market = next(
+            (
+                entry
+                for entry in getattr(client, "markets", {}).values()
+                if entry.get("symbol") == override or entry.get("id") == override
+            ),
+            None,
+        )
+        if market is None:
+            report.check("instrument", False, f"symbol {override!r} is not a loaded market")
+            return None
+        try:
+            return instrument_from_market(market)
+        except Exception as exc:
+            report.check("instrument", False, _error(exc))
+            return None
+
+    candidates = _market_candidates(client)
+    candidates.sort(
+        key=lambda market: (
+            _PREFERRED_SYMBOLS.index(market["symbol"])
+            if market.get("symbol") in _PREFERRED_SYMBOLS
+            else len(_PREFERRED_SYMBOLS),
+            str(market.get("symbol")),
+        )
+    )
+    skipped = 0
+    for market in candidates:
+        try:
+            instrument = instrument_from_market(market)
+            await adapter.fetch_instrument_spec(instrument)
+        except Exception:
+            skipped += 1
+            continue
+        report.info("instrument", f"{market.get('symbol')} multiplier={instrument.multiplier}")
+        if skipped:
+            report.info("instrument.skipped", f"{skipped} markets could not be represented")
+        return instrument
+
+    report.check("instrument", False, "no representable linear swap market was found")
+    return None
+
+
+def _mid_price(ticker: Any) -> Decimal | None:
+    return ticker.mid if ticker is not None else None
+
+
+async def _place_and_cancel(
+    adapter: CcxtAdapter,
+    order: UnifiedOrder,
+    label: str,
+    report: Report,
+) -> OrderResult | None:
+    submitted_at = datetime.now(UTC)
+    try:
+        result = await adapter.place_order(order)
+    except Exception as exc:
+        report.check(f"{label}.place", False, _error(exc))
+        return None
+    report.check(
+        f"{label}.place",
+        result.status in (OrderStatus.OPEN, OrderStatus.PARTIALLY_FILLED),
+        f"status={result.status.value} id={result.platform_order_id}",
+    )
+
+    try:
+        found = await adapter.get_order_by_client_id(order.client_order_id)
+    except Exception as exc:
+        report.check(f"{label}.lookup", False, _error(exc))
+        found = None
+    report.check(
+        f"{label}.lookup",
+        found is not None and result.platform_order_id in (None, found.platform_order_id),
+        f"found={found is not None} id={found.platform_order_id if found else None}",
+    )
+
+    try:
+        open_orders = await adapter.fetch_open_orders()
+    except Exception as exc:
+        report.check(f"{label}.open_listing", False, _error(exc))
+    else:
+        report.check(
+            f"{label}.open_listing",
+            order.client_order_id in open_orders,
+            f"open_orders={len(open_orders)}",
+        )
+
+    intent = OrderSubmissionIntent.from_order(
+        order,
+        client_order_id=order.client_order_id,
+        correlation_id=str(uuid.uuid4()),
+        submitted_at=submitted_at,
+    )
+    try:
+        resolution = await adapter.recover_order(OrderRecoveryContext(intent=intent))
+    except Exception as exc:
+        report.check(f"{label}.recover", False, _error(exc))
+    else:
+        recovered = resolution.result
+        report.check(
+            f"{label}.recover",
+            resolution.kind is OrderResolutionKind.FOUND
+            and recovered is not None
+            and recovered.client_order_id == order.client_order_id,
+            f"kind={resolution.kind.value}",
+        )
+
+    try:
+        canceled = await adapter.cancel_order(order.client_order_id)
+    except Exception as exc:
+        report.check(f"{label}.cancel", False, _error(exc))
+        return result
+    report.check(
+        f"{label}.cancel",
+        canceled.status is OrderStatus.CANCELLED,
+        f"status={canceled.status.value}",
+    )
+
+    try:
+        after = await adapter.get_order_by_client_id(order.client_order_id)
+    except Exception as exc:
+        report.check(f"{label}.cancel_readback", False, _error(exc))
+    else:
+        report.check(
+            f"{label}.cancel_readback",
+            after is not None and after.status is OrderStatus.CANCELLED,
+            f"status={after.status.value if after else None}",
+        )
+    return result
+
+
+async def _read_account(adapter: CcxtAdapter, report: Report) -> None:
+    try:
+        balances = await adapter.fetch_balances()
+    except Exception as exc:
+        report.check("balances", False, _error(exc))
+    else:
+        report.info("balances", f"currencies={len(balances)}")
+    try:
+        positions = await adapter.fetch_positions()
+    except Exception as exc:
+        report.check("positions", False, _error(exc))
+    else:
+        report.info("positions", f"open_legs={len(positions)}")
+
+
+async def _fill_pass(
+    adapter: CcxtAdapter,
+    instrument: Instrument,
+    quantity: Decimal,
+    report: Report,
+) -> None:
+    client_order_id = str(uuid.uuid4())
+    started_at = datetime.now(UTC)
+    order = UnifiedOrder(
+        instrument=instrument,
+        order_type=OrderType.MARKET,
+        side=OrderSide.BUY,
+        quantity=quantity,
+        time_in_force=TimeInForce.GTC,
+        client_order_id=client_order_id,
+    )
+    try:
+        result = await adapter.place_order(order)
+    except Exception as exc:
+        report.check("fill.market_place", False, _error(exc))
+        return
+    report.check(
+        "fill.market_place",
+        result.status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED),
+        f"status={result.status.value} id={result.platform_order_id}",
+    )
+
+    fills: dict[str, Any] = {}
+    for _ in range(10):
+        try:
+            fills = await adapter.fetch_fills(since=started_at)
+        except Exception as exc:
+            report.check("fill.fetch", False, _error(exc))
+            break
+        if fills.get(client_order_id):
+            break
+        await asyncio.sleep(1)
+    matched = fills.get(client_order_id, [])
+    report.check(
+        "fill.join",
+        bool(matched),
+        (
+            f"fills={len(matched)} platform_fill_id="
+            f"{matched[0].platform_fill_id if matched else None}"
+        ),
+    )
+
+    close = UnifiedOrder(
+        instrument=instrument,
+        order_type=OrderType.MARKET,
+        side=OrderSide.SELL,
+        quantity=quantity,
+        time_in_force=TimeInForce.GTC,
+        client_order_id=str(uuid.uuid4()),
+        reduce_only=True,
+    )
+    try:
+        closed = await adapter.place_order(close)
+    except Exception as exc:
+        report.check("fill.close", False, _error(exc))
+        return
+    report.check(
+        "fill.close",
+        closed.status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED),
+        f"status={closed.status.value} id={closed.platform_order_id}",
+    )
+
+
+async def _cleanup(adapter: CcxtAdapter, client_order_ids: list[str], report: Report) -> None:
+    for client_order_id in reversed(client_order_ids):
+        try:
+            await adapter.cancel_order(client_order_id)
+            report.info("cleanup.cancel", f"cancelled {client_order_id}")
+        except Exception as exc:
+            report.info("cleanup.cancel", f"{client_order_id} not cancelled: {_error(exc)}")
+
+
+async def _run(args: argparse.Namespace) -> int:
+    report = Report()
+    config = _load_config(report)
+    if config is None:
+        return report.exit_code
+
+    adapter = CcxtAdapter(config)
+    resting: list[str] = []
+    try:
+        try:
+            await adapter.connect()
+        except Exception as exc:
+            report.check("connect", False, _error(exc))
+            return report.exit_code
+        report.check("connect", adapter.is_connected, f"account={adapter.account_id}")
+
+        instrument = await _select_instrument(adapter, args.symbol, report)
+        if instrument is None:
+            return report.exit_code
+
+        try:
+            probe = await probe_ccxt(adapter, instruments=[instrument])
+        except Exception as exc:
+            report.check("probe", False, _error(exc))
+        else:
+            for row in probe.as_rows():
+                report.info(f"probe.{row['check']}", f"{row['status']} {row['detail']}")
+
+        await _read_account(adapter, report)
+
+        if not args.execute:
+            report.skip("order_pass", "read only; pass --execute to place and cancel orders")
+            return report.exit_code
+
+        try:
+            ticker = await adapter.fetch_ticker(instrument)
+        except Exception as exc:
+            report.check("ticker", False, _error(exc))
+            return report.exit_code
+        mid = _mid_price(ticker)
+        if mid is None or mid <= 0:
+            report.check("ticker", False, "no mid, last, or mark price")
+            return report.exit_code
+        report.info("ticker", f"mid={mid}")
+
+        quantity = args.quantity
+        limit = UnifiedOrder(
+            instrument=instrument,
+            order_type=OrderType.LIMIT,
+            side=OrderSide.BUY,
+            quantity=quantity,
+            time_in_force=TimeInForce.GTC,
+            client_order_id=str(uuid.uuid4()),
+            price=mid * Decimal("0.97"),
+        )
+        resting.append(limit.client_order_id or "")
+        await _place_and_cancel(adapter, limit, "regular", report)
+        resting.remove(limit.client_order_id or "")
+
+        trigger = UnifiedOrder(
+            instrument=instrument,
+            order_type=OrderType.STOP,
+            side=OrderSide.BUY,
+            quantity=quantity,
+            time_in_force=TimeInForce.GTC,
+            client_order_id=str(uuid.uuid4()),
+            stop_price=mid * Decimal("1.03"),
+        )
+        resting.append(trigger.client_order_id or "")
+        await _place_and_cancel(adapter, trigger, "trigger", report)
+        resting.remove(trigger.client_order_id or "")
+
+        if args.market_order:
+            await _fill_pass(adapter, instrument, quantity, report)
+        else:
+            report.skip("fill_pass", "pass --market-order to place a market order and join a fill")
+            report.skip("trigger_fill_join", "a fired trigger depends on market movement")
+
+        await _read_account(adapter, report)
+        return report.exit_code
+    finally:
+        await _cleanup(adapter, resting, report)
+        try:
+            await adapter.disconnect()
+        except Exception as exc:
+            report.info("disconnect", _error(exc))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--symbol", help="CCXT unified symbol or venue id; default is discovered")
+    parser.add_argument(
+        "--quantity", type=Decimal, default=Decimal("1"), help="order size in contracts; default 1"
+    )
+    parser.add_argument(
+        "--execute", action="store_true", help="place and cancel orders; off is read only"
+    )
+    parser.add_argument(
+        "--market-order",
+        action="store_true",
+        help="place a small market order and confirm a fill joins; implies --execute",
+    )
+    args = parser.parse_args(argv)
+    if args.market_order:
+        args.execute = True
+    return asyncio.run(_run(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

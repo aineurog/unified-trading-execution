@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from enum import StrEnum
 from typing import Any
 
 from unified_trading_execution.types.enums import (
@@ -131,6 +132,180 @@ class OrderResult:
             raise ValueError("created_at must be timezone-aware (UTC)")
         if self.updated_at.tzinfo is None:
             raise ValueError("updated_at must be timezone-aware (UTC)")
+
+
+class OrderSubmissionState(StrEnum):
+    """Lifecycle of a durable order submission intent.
+
+    ``PENDING`` on ``OrderStatus`` describes a platform order state, so the
+    submission lifecycle has its own states:
+
+    - ``PREPARED``: intent persisted, adapter not yet called (definitely not sent).
+    - ``DISPATCHED``: adapter call started (the request may or may not have left).
+    - ``UNKNOWN``: the call failed ambiguously and the venue outcome is unproven.
+    - ``RESOLVED``: the outcome is known (landed or authoritatively absent).
+    - ``REJECTED``: the order was definitively not submitted.
+    """
+
+    PREPARED = "PREPARED"
+    DISPATCHED = "DISPATCHED"
+    UNKNOWN = "UNKNOWN"
+    RESOLVED = "RESOLVED"
+    REJECTED = "REJECTED"
+
+
+class OrderResolutionKind(StrEnum):
+    """Outcome of a recovery lookup for an outstanding submission."""
+
+    FOUND = "FOUND"
+    ABSENT = "ABSENT"  # authoritative absence on a certified complete lookup
+    INDETERMINATE = "INDETERMINATE"  # incomplete evidence — never treat as absent
+
+
+@dataclass(frozen=True, slots=True)
+class OrderSubmissionIntent:
+    """Durable record of an order request persisted before venue submission.
+
+    Carries the complete UTE order intent plus the generated client order ID and
+    correlation ID, so a process crash and restart can resolve the submission
+    without a blind retry. Written by dispatch before the adapter call and
+    advanced through :class:`OrderSubmissionState`.
+    """
+
+    client_order_id: str
+    correlation_id: str
+    instrument: Instrument
+    order_type: OrderType
+    side: OrderSide
+    quantity: Decimal
+    time_in_force: TimeInForce
+    price: Decimal | None
+    stop_price: Decimal | None
+    reduce_only: bool
+    client_tag: str | None
+    take_profit: TpSlAttachment | None
+    stop_loss: TpSlAttachment | None
+    expire_at: datetime | None
+    state: OrderSubmissionState
+    submitted_at: datetime
+    updated_at: datetime
+    platform_order_id: str | None = None
+    venue_namespace: str | None = None
+    detail: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.submitted_at.tzinfo is None:
+            raise ValueError("submitted_at must be timezone-aware (UTC)")
+        if self.updated_at.tzinfo is None:
+            raise ValueError("updated_at must be timezone-aware (UTC)")
+        if self.expire_at is not None and self.expire_at.tzinfo is None:
+            raise ValueError("expire_at must be timezone-aware (UTC)")
+
+    @classmethod
+    def from_order(
+        cls,
+        order: UnifiedOrder,
+        *,
+        client_order_id: str,
+        correlation_id: str,
+        submitted_at: datetime,
+    ) -> OrderSubmissionIntent:
+        """Build a ``PREPARED`` intent from a fully validated order request."""
+        return cls(
+            client_order_id=client_order_id,
+            correlation_id=correlation_id,
+            instrument=order.instrument,
+            order_type=order.order_type,
+            side=order.side,
+            quantity=order.quantity,
+            time_in_force=order.time_in_force,
+            price=order.price,
+            stop_price=order.stop_price,
+            reduce_only=order.reduce_only,
+            client_tag=order.client_tag,
+            take_profit=order.take_profit,
+            stop_loss=order.stop_loss,
+            expire_at=order.expire_at,
+            state=OrderSubmissionState.PREPARED,
+            submitted_at=submitted_at,
+            updated_at=submitted_at,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PlatformOrderSnapshot:
+    """A venue order state as reported by the adapter, without core correlation.
+
+    Core owns the join back to the intent and its correlation ID; the adapter
+    only reports what the venue returned. Used when an adapter can represent a
+    recovered order as a snapshot rather than a full ``OrderResult``.
+    """
+
+    platform_order_id: str
+    status: OrderStatus
+    filled_quantity: Decimal
+    average_fill_price: Decimal | None
+    updated_at: datetime
+    platform_client_order_id: str | None = None
+    venue_namespace: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.updated_at.tzinfo is None:
+            raise ValueError("updated_at must be timezone-aware (UTC)")
+        if self.filled_quantity < 0:
+            raise ValueError(f"filled_quantity must be >= 0, got {self.filled_quantity}")
+
+
+@dataclass(frozen=True, slots=True)
+class OrderRecoveryContext:
+    """Core provided context for resolving one outstanding submission.
+
+    Handed to the adapter on recovery so it never needs StateStore access: the
+    intent already carries the client order ID, instrument, submission time,
+    requested attributes, and any acknowledged platform order ID or namespace.
+    """
+
+    intent: OrderSubmissionIntent
+
+    @property
+    def client_order_id(self) -> str:
+        return self.intent.client_order_id
+
+    @property
+    def instrument(self) -> Instrument:
+        return self.intent.instrument
+
+    @property
+    def submitted_at(self) -> datetime:
+        return self.intent.submitted_at
+
+    @property
+    def platform_order_id(self) -> str | None:
+        return self.intent.platform_order_id
+
+    @property
+    def venue_namespace(self) -> str | None:
+        return self.intent.venue_namespace
+
+
+@dataclass(frozen=True, slots=True)
+class OrderResolution:
+    """The result of resolving one outstanding submission.
+
+    ``FOUND`` carries the venue state as a full ``OrderResult`` or a
+    ``PlatformOrderSnapshot``. ``ABSENT`` may only be returned by an adapter
+    that certified its lookup is complete; incomplete evidence must return
+    ``INDETERMINATE`` and core treats it as unresolved.
+    """
+
+    kind: OrderResolutionKind
+    result: OrderResult | None = None
+    snapshot: PlatformOrderSnapshot | None = None
+    detail: str = ""
+
+    def __post_init__(self) -> None:
+        if self.kind is OrderResolutionKind.FOUND and self.result is None and self.snapshot is None:
+            raise ValueError("a FOUND resolution must carry result or snapshot")
 
 
 @dataclass(frozen=True, slots=True)

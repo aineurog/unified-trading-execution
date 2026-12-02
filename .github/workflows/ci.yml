@@ -25,6 +25,7 @@ jobs:
         run: |
           pip install -e packages/core
           pip install -e packages/adapter-bybit
+          pip install -e packages/adapter-ccxt
           pip install -e packages/adapter-ctrader
           pip install -e packages/adapter-metatrader
           pip install -e packages/adapter-ibkr
@@ -63,6 +64,7 @@ jobs:
         run: |
           pip install -e packages/core
           pip install -e packages/adapter-bybit
+          pip install -e packages/adapter-ccxt
           pip install -e packages/adapter-ctrader
           pip install -e packages/adapter-metatrader
           pip install -e packages/adapter-ibkr

@@ -1,0 +1,519 @@
+"""Pure translation between unified orders and CCXT order payloads.
+
+Two profiles are reviewed today. Kraken spot expresses stop and stop limit
+orders through CCXT's ``stopLossPrice`` conditional namespace, which Kraken
+turns into ``stop-loss`` and ``stop-loss-limit`` order types. OKX linear swaps
+express the same order types through a trigger order: ``triggerPrice`` plus the
+algo client order id. Every other exchange, market family, or subtype is
+rejected until its own mapping is documented and tested.
+
+Numeric values reach this module already formatted by the connected client's
+precision helpers, so no float is ever stringified here. Responses are parsed
+through the centralized string based ``Decimal`` path.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+
+from unified_trading_execution.ccxt.numeric import as_decimal
+from unified_trading_execution.ccxt.profiles import CcxtMarketType
+from unified_trading_execution.errors import (
+    InvalidOrderError,
+    PlatformError,
+    UnsupportedOrderTypeError,
+    UnsupportedProfileError,
+)
+from unified_trading_execution.types.enums import (
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    TimeInForce,
+)
+from unified_trading_execution.types.order import OrderResult, UnifiedOrder
+
+_UUID_DASHED = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_UUID_PLAIN = re.compile(r"^[0-9a-fA-F]{32}$")
+_OKX_HEX = re.compile(r"^[0-9a-fA-F]{32}$")
+_KRAKEN_FREE_TEXT = re.compile(r"^[A-Za-z0-9._:-]{1,18}$")
+
+_KRAKEN_TIME_IN_FORCE: dict[OrderType, frozenset[TimeInForce]] = {
+    OrderType.MARKET: frozenset({TimeInForce.GTC}),
+    OrderType.STOP: frozenset({TimeInForce.GTC}),
+    OrderType.LIMIT: frozenset({TimeInForce.GTC, TimeInForce.IOC}),
+    OrderType.STOP_LIMIT: frozenset({TimeInForce.GTC, TimeInForce.IOC}),
+}
+
+# OKX trigger orders ignore time in force: CCXT overrides ordType to ``trigger``
+# before the ioc/fok branch can reach the wire, so only GTC is honest there.
+_OKX_TIME_IN_FORCE: dict[OrderType, frozenset[TimeInForce]] = {
+    OrderType.MARKET: frozenset({TimeInForce.GTC}),
+    OrderType.STOP: frozenset({TimeInForce.GTC}),
+    OrderType.LIMIT: frozenset({TimeInForce.GTC, TimeInForce.IOC, TimeInForce.FOK}),
+    OrderType.STOP_LIMIT: frozenset({TimeInForce.GTC}),
+}
+
+_KRANKEN_STATUS: dict[str, OrderStatus] = {
+    "pending": OrderStatus.PENDING,
+    "pending_new": OrderStatus.PENDING,
+    "new": OrderStatus.OPEN,
+    "open": OrderStatus.OPEN,
+    "partially_filled": OrderStatus.PARTIALLY_FILLED,
+    "filled": OrderStatus.FILLED,
+    "closed": OrderStatus.FILLED,
+    "canceled": OrderStatus.CANCELLED,
+    "cancelled": OrderStatus.CANCELLED,
+    "expired": OrderStatus.EXPIRED,
+    "rejected": OrderStatus.REJECTED,
+}
+
+_OKX_STATUS: dict[str, OrderStatus] = {
+    "live": OrderStatus.OPEN,
+    "partially_filled": OrderStatus.PARTIALLY_FILLED,
+    "partially_effective": OrderStatus.PARTIALLY_FILLED,
+    "filled": OrderStatus.FILLED,
+    "effective": OrderStatus.FILLED,
+    "canceled": OrderStatus.CANCELLED,
+    "mmp_canceled": OrderStatus.CANCELLED,
+    "order_failed": OrderStatus.REJECTED,
+}
+
+_UNIFIED_STATUS: dict[str, OrderStatus] = {
+    "open": OrderStatus.OPEN,
+    "closed": OrderStatus.FILLED,
+    "canceled": OrderStatus.CANCELLED,
+    "cancelled": OrderStatus.CANCELLED,
+    "expired": OrderStatus.EXPIRED,
+    "rejected": OrderStatus.REJECTED,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class CcxtOrderRequest:
+    """The arguments of one CCXT ``create_order`` call."""
+
+    symbol: str
+    order_type: str
+    side: str
+    amount: str
+    price: str | None
+    params: dict[str, object]
+
+
+def to_kraken_client_order_id(client_order_id: str) -> str:
+    """Return a Kraken accepted ``cl_ord_id`` for a unified client order ID.
+
+    Kraken accepts a dashed or plain UUID verbatim, or free text of at most 18
+    ASCII characters. A UUID is normalized to lowercase so the same core ID
+    resolves to the same venue ID before and after a restart.
+    """
+    if _UUID_DASHED.fullmatch(client_order_id) or _UUID_PLAIN.fullmatch(client_order_id):
+        return client_order_id.lower()
+    if _KRAKEN_FREE_TEXT.fullmatch(client_order_id):
+        return client_order_id
+    raise InvalidOrderError(
+        "Kraken client_order_id must be a UUID or 1-18 characters using only "
+        "letters, digits, '.', '_', ':', or '-'"
+    )
+
+
+def to_okx_client_order_id(client_order_id: str) -> str:
+    """Return a 32 character OKX client order ID for a unified client order ID.
+
+    OKX caps ``clOrdId`` and ``algoClOrdId`` at 32 alphanumeric characters, so
+    a dashed UUID is sent without its dashes. Free text is rejected rather than
+    truncated, because truncation would break the round trip on restart.
+    """
+    if _UUID_DASHED.fullmatch(client_order_id) or _OKX_HEX.fullmatch(client_order_id):
+        return client_order_id.replace("-", "").lower()
+    raise InvalidOrderError(
+        "OKX client_order_id must be a UUID; OKX accepts at most 32 alphanumeric "
+        "characters and the adapter never truncates an identifier"
+    )
+
+
+def from_okx_client_order_id(candidate: str) -> str:
+    """Return the unified form of an OKX client order ID.
+
+    A 32 character value is rewritten as the dashed UUID the core issued, so a
+    venue echo joins back to the stored record. Anything else is left verbatim.
+    """
+    if _OKX_HEX.fullmatch(candidate):
+        text = candidate.lower()
+        return f"{text[0:8]}-{text[8:12]}-{text[12:16]}-{text[16:20]}-{text[20:32]}"
+    return candidate
+
+
+def to_venue_client_order_id(exchange_id: str, client_order_id: str) -> str:
+    """Return the client order ID shape the profile's venue accepts."""
+    if exchange_id == "kraken":
+        return to_kraken_client_order_id(client_order_id)
+    if exchange_id == "okx":
+        return to_okx_client_order_id(client_order_id)
+    raise UnsupportedProfileError(
+        f"CCXT client order ID mapping is not certified for {exchange_id!r}"
+    )
+
+
+def entry_client_order_id(
+    entry: Mapping[str, object],
+    *,
+    exchange_id: str | None = None,
+) -> object:
+    """Return the client order ID of a CCXT order in unified form.
+
+    OKX trigger orders carry ``algoClOrdId`` in the raw payload and CCXT only
+    copies ``clOrdId`` into the unified field, so the raw field is read first.
+    Every OKX identifier is normalized back to the dashed UUID core issued.
+    """
+    info = entry.get("info")
+    if exchange_id == "okx":
+        if isinstance(info, Mapping):
+            algo_id = info.get("algoClOrdId")
+            if isinstance(algo_id, str) and algo_id.strip():
+                return from_okx_client_order_id(algo_id)
+        candidate = entry.get("clientOrderId")
+        if isinstance(candidate, str) and candidate.strip():
+            return from_okx_client_order_id(candidate)
+        if isinstance(info, Mapping):
+            ordered_id = info.get("clOrdId")
+            if isinstance(ordered_id, str) and ordered_id.strip():
+                return from_okx_client_order_id(ordered_id)
+        return None
+
+    candidate = entry.get("clientOrderId")
+    if isinstance(candidate, str) and candidate.strip():
+        return candidate
+    if isinstance(info, Mapping):
+        return info.get("cl_ord_id")
+    return None
+
+
+def is_same_client_order_id(
+    candidate: object,
+    expected: str,
+    *,
+    exchange_id: str | None = None,
+) -> bool:
+    """Whether a venue client order ID is the one this adapter submitted.
+
+    UUIDs are compared case insensitively because the adapter sends them in a
+    normalized shape but a venue may echo them differently. Free text stays
+    exact. OKX drops the dashes on the wire, so both shapes are canonicalized.
+    """
+    if not isinstance(candidate, str):
+        return False
+    if exchange_id == "okx":
+        return _okx_id_key(candidate) == _okx_id_key(expected)
+    if candidate == expected:
+        return True
+    if _UUID_DASHED.fullmatch(candidate) or _UUID_PLAIN.fullmatch(candidate):
+        return candidate.lower() == expected.lower()
+    return False
+
+
+def _okx_id_key(value: str) -> str:
+    if _UUID_DASHED.fullmatch(value) or _UUID_PLAIN.fullmatch(value):
+        return value.replace("-", "").lower()
+    return value
+
+
+def build_order_request(
+    order: UnifiedOrder,
+    *,
+    exchange_id: str,
+    market_type: CcxtMarketType,
+    symbol: str,
+    amount: str,
+    price: str | None,
+    stop_price: str | None,
+    subtype: str | None = None,
+) -> CcxtOrderRequest:
+    """Translate a validated unified order for its certified profile.
+
+    The caller formats *amount*, *price*, and *stop_price* with the connected
+    client's precision helpers. Attached take profit or stop loss, hedge legs,
+    and unsupported time in force values are rejected rather than approximated.
+    """
+    _require_supported_profile(exchange_id, market_type, subtype)
+    if exchange_id == "okx":
+        return _build_okx_request(
+            order,
+            symbol=symbol,
+            amount=amount,
+            price=price,
+            stop_price=stop_price,
+        )
+    return _build_kraken_request(
+        order,
+        symbol=symbol,
+        amount=amount,
+        price=price,
+        stop_price=stop_price,
+    )
+
+
+def _build_kraken_request(
+    order: UnifiedOrder,
+    *,
+    symbol: str,
+    amount: str,
+    price: str | None,
+    stop_price: str | None,
+) -> CcxtOrderRequest:
+    client_order_id = order.client_order_id
+    if client_order_id is None:
+        raise InvalidOrderError("Core must assign client_order_id before CCXT order placement")
+    if order.reduce_only:
+        raise UnsupportedOrderTypeError("Kraken spot does not support reduce_only orders")
+    if order.position_id is not None:
+        raise UnsupportedOrderTypeError("Kraken spot order placement cannot target a position_id")
+    if order.take_profit is not None or order.stop_loss is not None:
+        raise UnsupportedOrderTypeError(
+            "Kraken spot order level take_profit/stop_loss attachments are not certified"
+        )
+
+    supported = _KRAKEN_TIME_IN_FORCE[order.order_type]
+    if order.time_in_force not in supported:
+        raise UnsupportedOrderTypeError(
+            f"Kraken spot {order.order_type.value} orders do not support "
+            f"time_in_force={order.time_in_force.value}"
+        )
+
+    params: dict[str, object] = {
+        "clientOrderId": to_kraken_client_order_id(client_order_id),
+    }
+    if order.time_in_force is TimeInForce.IOC:
+        params["timeInForce"] = TimeInForce.IOC.value
+    if order.order_type in (OrderType.STOP, OrderType.STOP_LIMIT):
+        if stop_price is None:
+            raise InvalidOrderError("stop_price is required for stop orders")
+        params["stopLossPrice"] = stop_price
+
+    if order.order_type in (OrderType.MARKET, OrderType.STOP):
+        ccxt_type = "market"
+        ccxt_price = None
+    else:
+        if price is None:
+            raise InvalidOrderError("price is required for limit orders")
+        ccxt_type = "limit"
+        ccxt_price = price
+
+    return CcxtOrderRequest(
+        symbol=symbol,
+        order_type=ccxt_type,
+        side="buy" if order.side is OrderSide.BUY else "sell",
+        amount=amount,
+        price=ccxt_price,
+        params=params,
+    )
+
+
+def _build_okx_request(
+    order: UnifiedOrder,
+    *,
+    symbol: str,
+    amount: str,
+    price: str | None,
+    stop_price: str | None,
+) -> CcxtOrderRequest:
+    client_order_id = order.client_order_id
+    if client_order_id is None:
+        raise InvalidOrderError("Core must assign client_order_id before CCXT order placement")
+    if order.position_id is not None:
+        raise UnsupportedOrderTypeError(
+            "OKX linear swap order placement cannot target a position_id; "
+            "the profile is certified for net position mode"
+        )
+    if order.take_profit is not None or order.stop_loss is not None:
+        raise UnsupportedOrderTypeError(
+            "OKX order level take_profit/stop_loss attachments are not certified"
+        )
+
+    supported = _OKX_TIME_IN_FORCE[order.order_type]
+    if order.time_in_force not in supported:
+        raise UnsupportedOrderTypeError(
+            f"OKX linear swap {order.order_type.value} orders do not support "
+            f"time_in_force={order.time_in_force.value}"
+        )
+
+    venue_id = to_okx_client_order_id(client_order_id)
+    trigger = order.order_type in (OrderType.STOP, OrderType.STOP_LIMIT)
+    params: dict[str, object] = {}
+    if trigger:
+        if stop_price is None:
+            raise InvalidOrderError("stop_price is required for stop orders")
+        # CCXT only forwards ``clientOrderId`` as ``clOrdId``; the algo endpoint
+        # requires ``algoClOrdId``, which survives the parameter omit list.
+        params["algoClOrdId"] = venue_id
+        params["triggerPrice"] = stop_price
+    else:
+        params["clientOrderId"] = venue_id
+        if order.time_in_force is not TimeInForce.GTC:
+            params["timeInForce"] = order.time_in_force.value
+    if order.reduce_only:
+        params["reduceOnly"] = True
+
+    if order.order_type in (OrderType.MARKET, OrderType.STOP):
+        ccxt_type = "market"
+        ccxt_price = None
+    else:
+        if price is None:
+            raise InvalidOrderError("price is required for limit orders")
+        ccxt_type = "limit"
+        ccxt_price = price
+
+    return CcxtOrderRequest(
+        symbol=symbol,
+        order_type=ccxt_type,
+        side="buy" if order.side is OrderSide.BUY else "sell",
+        amount=amount,
+        price=ccxt_price,
+        params=params,
+    )
+
+
+def parse_order_result(
+    entry: Mapping[str, object],
+    *,
+    client_order_id: str,
+    fallback_time: datetime,
+    exchange_id: str | None = None,
+) -> OrderResult:
+    """Build an :class:`OrderResult` from a CCXT unified order structure.
+
+    A create response may omit status, quantities, and timestamps; the result
+    then reports ``PENDING`` with no fill and the time the request was sent.
+    OKX reports a rejected order as a status with an empty id, so its ``sCode``
+    is inspected first to raise with the venue message.
+    """
+    if fallback_time.tzinfo is None:
+        raise ValueError("fallback_time must be timezone-aware (UTC)")
+
+    if exchange_id == "okx":
+        info = entry.get("info")
+        if isinstance(info, Mapping):
+            s_code = info.get("sCode")
+            if isinstance(s_code, str) and s_code and s_code != "0":
+                detail = info.get("sMsg")
+                raise InvalidOrderError(f"OKX rejected the order ({s_code}): {detail}")
+
+    platform_order_id = entry.get("id")
+    if not isinstance(platform_order_id, str) or not platform_order_id.strip():
+        raise PlatformError("CCXT order response is missing an id")
+
+    filled_quantity = _non_negative_decimal(entry.get("filled"), field="filled", default=Decimal(0))
+    average_fill_price = _optional_positive_decimal(entry.get("average"), field="average")
+    if average_fill_price is None and filled_quantity > 0:
+        cost = _optional_positive_decimal(entry.get("cost"), field="cost")
+        if cost is not None:
+            average_fill_price = cost / filled_quantity
+    if filled_quantity > 0 and average_fill_price is None:
+        raise PlatformError("CCXT filled order response is missing an average fill price")
+
+    created_at = _timestamp(entry.get("timestamp")) or fallback_time
+    updated_at = _timestamp(entry.get("lastUpdateTimestamp")) or created_at
+
+    return OrderResult(
+        client_order_id=client_order_id,
+        platform_order_id=platform_order_id,
+        status=map_order_status(entry, exchange_id=exchange_id),
+        filled_quantity=filled_quantity,
+        average_fill_price=average_fill_price,
+        created_at=created_at,
+        updated_at=updated_at,
+    )
+
+
+def map_order_status(
+    entry: Mapping[str, object],
+    *,
+    exchange_id: str | None = None,
+) -> OrderStatus:
+    """Map a CCXT order status, preferring the venue's own raw status.
+
+    OKX reports the raw state in ``info.state`` and CCXT collapses
+    ``partially_filled`` into ``open``, so the venue field is read first.
+    """
+    info = entry.get("info")
+    if isinstance(info, Mapping):
+        if exchange_id == "okx":
+            raw_state = info.get("state")
+            if raw_state is not None and raw_state != "":
+                return _map_status_text(raw_state, _OKX_STATUS, source="OKX")
+        else:
+            raw_status = info.get("status")
+            if raw_status is not None:
+                return _map_status_text(raw_status, _KRANKEN_STATUS, source="venue")
+    return _map_status_text(entry.get("status"), _UNIFIED_STATUS, source="CCXT")
+
+
+def _map_status_text(
+    value: object,
+    table: Mapping[str, OrderStatus],
+    *,
+    source: str,
+) -> OrderStatus:
+    if value is None or value == "":
+        return OrderStatus.PENDING
+    if not isinstance(value, str):
+        raise PlatformError(f"{source} order status is not a string: {value!r}")
+    status = table.get(value.strip().lower())
+    if status is None:
+        raise PlatformError(f"Unknown {source} order status {value!r}")
+    return status
+
+
+def _require_supported_profile(
+    exchange_id: str,
+    market_type: CcxtMarketType,
+    subtype: str | None,
+) -> None:
+    if exchange_id == "kraken" and market_type is CcxtMarketType.SPOT and subtype is None:
+        return
+    if exchange_id == "okx" and market_type is CcxtMarketType.SWAP and subtype == "linear":
+        return
+    raise UnsupportedProfileError(
+        "CCXT order mapping is certified only for Kraken spot and OKX linear swaps; "
+        f"refusing {exchange_id!r} {market_type.value} subtype {subtype!r}"
+    )
+
+
+def _non_negative_decimal(value: object, *, field: str, default: Decimal) -> Decimal:
+    if value is None or value == "":
+        return default
+    try:
+        parsed = as_decimal(value, field=field)
+    except ValueError as exc:
+        raise PlatformError(f"CCXT order response has invalid {field}") from exc
+    if parsed < 0:
+        raise PlatformError(f"CCXT order response has negative {field}: {parsed}")
+    return parsed
+
+
+def _optional_positive_decimal(value: object, *, field: str) -> Decimal | None:
+    parsed = _non_negative_decimal(value, field=field, default=Decimal(0))
+    return parsed if parsed > 0 else None
+
+
+def _timestamp(value: object) -> datetime | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise PlatformError(f"CCXT order response has invalid timestamp: {value!r}")
+    try:
+        milliseconds = int(value)
+    except (TypeError, ValueError) as exc:
+        raise PlatformError(f"CCXT order response has invalid timestamp: {value!r}") from exc
+    if milliseconds <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(milliseconds / 1000, tz=UTC)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise PlatformError(f"CCXT order response has invalid timestamp: {value!r}") from exc

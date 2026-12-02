@@ -40,6 +40,7 @@ instead of a specific venue.
 | Interactive Brokers | Stocks, options, futures | `ibkr` |
 | MetaTrader 5 | Forex, CFDs (Windows only) | `metatrader` |
 | cTrader | In development | `ctrader` |
+| CCXT (breadth tier) | Crypto spot and derivatives across CCXT exchanges; Kraken spot is a candidate, OKX linear swaps are mock tested in demo | `ccxt` |
 
 ## Installation
 
@@ -55,6 +56,7 @@ pip install "unified-trading-execution[bybit]"
 pip install "unified-trading-execution[hyperliquid]"
 pip install "unified-trading-execution[ibkr]"
 pip install "unified-trading-execution[metatrader]"   # Windows only
+pip install "unified-trading-execution[ccxt]"
 
 # Every adapter
 pip install "unified-trading-execution[all]"
