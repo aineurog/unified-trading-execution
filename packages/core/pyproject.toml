@@ -8,7 +8,7 @@ version = "0.0.4"
 description = "A modular, plug and play order execution library for Python with adapters for Binance, Bybit, cTrader, Hyperliquid, Interactive Brokers and MetaTrader 5"
 readme = "README.md"
 requires-python = ">=3.11"
-license = {text = "Apache-2.0"}
+license = "Apache-2.0"
 authors = [
     {name = "Syed Qaisar Jalil"},
 ]
@@ -27,7 +27,6 @@ keywords = [
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: Apache Software License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
