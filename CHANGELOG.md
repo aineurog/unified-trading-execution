@@ -19,10 +19,11 @@ versioning once it reaches a stable API.
   fills; submission recovery; ticker and candle reads; and string based numeric
   fidelity.
 - Second reviewed profile for OKX linear swaps in the demo environment, net
-  account mode, recorded as `mock_tested`. Trigger orders route through the algo
-  endpoint with an algo client order id; open orders page with the venue `after`
-  cursor; recovery honours the seven day history window; and a fired trigger
-  joins its fill through `linkedAlgoOrd`. Evidence lives at
+  account mode, recorded as `sandbox_validated` after a passing demo conformance
+  run. Trigger orders route through the algo endpoint with an algo client order
+  id; open orders page with the venue `after` cursor; recovery honours the seven
+  day history window; and a fired trigger joins its fill through
+  `linkedAlgoOrd`. Evidence lives at
   `packages/adapter-ccxt/certifications/okx-swap-linear.md`.
 - A capability matrix that enables a feature only when the profile certifies
   it and the implementation serves it. Denied and stale profiles enable
@@ -71,9 +72,9 @@ versioning once it reaches a stable API.
   at the pinned CCXT release, so promotion needs a documented live test with
   minimal funds or a substitute venue.
 - OKX linear swaps are usable in the demo environment, in net account mode
-  only, at `mock_tested`. They have not been validated against the venue, so
-  promotion to `sandbox_validated` and `certified` still needs a recorded demo
-  run.
+  only, at `sandbox_validated`. The promotion rests on the recorded run in
+  `packages/adapter-ccxt/certifications/okx-swap-linear.md`. Promotion to
+  `certified` still needs sign off.
 - Position protection and native position scoped trailing are explicitly
   unsupported. Calls raise `NotImplementedError` instead of reporting a false
   absence. Synthetic trailing is unavailable because it needs position

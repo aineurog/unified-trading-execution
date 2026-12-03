@@ -219,9 +219,9 @@ class CcxtProfileRegistry:
 
 
 # The shipped allowlist. Kraken spot stays a candidate until its first slice
-# passes a venue test. OKX linear swaps are mock tested in the demo environment,
-# which is the substitute used because Kraken advertises no sandbox at the
-# pinned CCXT release.
+# passes a venue test. OKX linear swaps are validated against the demo
+# environment, which is the substitute used because Kraken advertises no sandbox
+# at the pinned CCXT release.
 DEFAULT_PROFILE_REGISTRY = CcxtProfileRegistry(
     (
         ProfileCertification(
@@ -236,7 +236,7 @@ DEFAULT_PROFILE_REGISTRY = CcxtProfileRegistry(
                 "linear",
                 CcxtEnvironment.DEMO,
             ),
-            status=CertificationStatus.MOCK_TESTED,
+            status=CertificationStatus.SANDBOX_VALIDATED,
             capabilities=frozenset(
                 {
                     ProfileCapability.ORDER_TYPES,
@@ -250,7 +250,7 @@ DEFAULT_PROFILE_REGISTRY = CcxtProfileRegistry(
             notes=(
                 "OKX linear swaps in the demo environment, net position mode. "
                 "Trigger orders route through the algo endpoint with an algo "
-                "client order id. Mock tested before demo validation."
+                "client order id. Validated by the recorded demo conformance run."
             ),
         ),
     )

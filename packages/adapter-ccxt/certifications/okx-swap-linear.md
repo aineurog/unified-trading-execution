@@ -9,11 +9,11 @@
 | `subtype` | `linear` |
 | `environment` | `demo` |
 | `account_modes` | `{"net"}` |
-| Shipped status | `mock_tested` |
+| Shipped status | `sandbox_validated` |
 
-The shipped allowlist entry is `MOCK_TESTED`. It is usable today, so a client
-can be constructed for the demo environment. It is not yet `SANDBOX_VALIDATED`
-or `CERTIFIED`; those need a recorded run against the OKX demo venue.
+The shipped allowlist entry is `SANDBOX_VALIDATED`, so a client can be
+constructed for the demo environment. It is not yet `CERTIFIED`; that needs
+sign off on the recorded run below.
 
 ## Why this profile
 
@@ -147,28 +147,44 @@ absent. Any lookup failure raises, so an incomplete search is never reported as
 absence. A snapshot is returned only when the echoed client order id matches the
 submission.
 
+## Recorded demo run
+
+Run on 2026-12-03 by the operator against the OKX demo venue, with the pinned
+`ccxt==4.5.95`, on account `okx-swap-linear-demo-4fced6eaa621b4f7` in net
+position mode. The selected instrument was `DOGE/USDT:USDT`, multiplier 1000.
+Two passes were recorded: `--execute` and `--market-order` (which implies
+execute). Every check passed; no venue message or failure was reported.
+
+| Check | Result |
+| --- | --- |
+| connect | pass, demo account resolved |
+| probe instrument, ticker, candles | available |
+| probe balances | available, 4 currencies |
+| probe positions | available, 0 open legs |
+| probe open orders | available |
+| probe fills | available, 10 client IDs with fills |
+| probe client order ID | available, echoed on readable records |
+| regular limit place, lookup, open listing | pass, read back `OPEN` |
+| regular recovery | pass, `FOUND` |
+| regular cancel and read back | pass, `CANCELLED` |
+| trigger place, lookup, open listing | pass, read back `OPEN` |
+| trigger recovery | pass, `FOUND` |
+| trigger cancel and read back | pass, `CANCELLED` |
+| market order place, status, fill join | pass, read back `FILLED`, one fill joined with `platform_fill_id=2504689286` |
+| reduce only close place, status | pass, read back `FILLED` |
+| final balances and positions | available, 0 open legs |
+
+The create reply carried no venue state, so each placement reported `PENDING`
+and the read back proved the working or filled state. That matches the Orders
+section above.
+
+A fired trigger fill was not exercised, because it needs market movement. The
+`linkedAlgoOrd` join is covered by deterministic tests and stays a separate
+venue step when a trigger fires during a run.
+
 ## Remaining promotion steps
 
-To move this profile past `mock_tested`:
+To move this profile past `sandbox_validated`:
 
-1. Provide OKX demo API credentials (key, secret, passphrase) for a net mode
-   account through `OKX_DEMO_API_KEY`, `OKX_DEMO_API_SECRET`, and
-   `OKX_DEMO_PASSPHRASE`.
-2. Run the read only pass first:
-   `python packages/adapter-ccxt/conformance/okx_swap_linear_demo.py`. It
-   reports market resolution, balances, positions, open orders, fills, and
-   client order ID evidence without writing.
-3. Run the order pass:
-   `python packages/adapter-ccxt/conformance/okx_swap_linear_demo.py --execute`.
-   It places and cancels a regular limit order and a trigger order, reads each
-   back by client id, checks the open listing and recovery, and confirms the
-   cancelled state.
-4. Add `--market-order` to place a small market order and confirm a fill joins
-   through the venue order id. A fired trigger fill needs market movement, so the
-   `linkedAlgoOrd` join stays a separate step when one occurs.
-5. Record the run, including the CCXT version, the result of each check, and any
-   venue message. Promote to `sandbox_validated` only if every check passes.
-6. Promote to `certified` after sign off, and keep the record with the release.
-
-No demo credentials were used to reach `mock_tested`. The current evidence is
-the CCXT 4.5.95 source review plus the deterministic tests listed above.
+1. Sign off on the recorded demo run and the documented limitations.
+2. Promote to `certified` and keep the record with the release.

@@ -33,7 +33,7 @@ the venue environment.
 
 | Record | Profile | Status |
 | --- | --- | --- |
-| [okx-swap-linear.md](okx-swap-linear.md) | OKX linear swaps, demo, net account mode | `mock_tested` |
+| [okx-swap-linear.md](okx-swap-linear.md) | OKX linear swaps, demo, net account mode | `sandbox_validated` |
 | Kraken spot | Kraken spot, live | `candidate` (no record yet) |
 
 Kraken spot remains a `candidate` in the shipped allowlist and has no

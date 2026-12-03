@@ -22,10 +22,11 @@ environment at the pinned release, so validation needs a documented live test
 with minimal funds or a substitute venue.
 
 The second reviewed profile is OKX linear swaps in the demo environment, in net
-account mode, recorded as `mock_tested`. It replaces Kraken spot as the venue
-validation substitute because Kraken offers no test environment. It is usable
-in the demo environment today, but has not been validated against the venue. Its
-evidence record is `certifications/okx-swap-linear.md`.
+account mode, recorded as `sandbox_validated`. It replaces Kraken spot as the
+venue validation substitute because Kraken offers no test environment. A demo
+conformance run passed every check, and the run is recorded with its evidence at
+`certifications/okx-swap-linear.md`. Promotion to `certified` still needs sign
+off.
 
 Position protection and native position scoped trailing are explicitly
 unsupported. Calls raise `NotImplementedError` instead of reporting a false
@@ -92,8 +93,8 @@ It uses deterministic fakes for the vendor client; no live account is used.
 
 ## Demo conformance
 
-`conformance/okx_swap_linear_demo.py` is the operator run pass used to promote
-the OKX linear swap demo profile past `mock_tested`. It reads credentials from
+`conformance/okx_swap_linear_demo.py` is the operator run pass used to validate
+the OKX linear swap demo profile against the demo venue. It reads credentials from
 `OKX_DEMO_API_KEY`, `OKX_DEMO_API_SECRET`, and `OKX_DEMO_PASSPHRASE` for a net
 position mode demo account, and never prints them.
 
