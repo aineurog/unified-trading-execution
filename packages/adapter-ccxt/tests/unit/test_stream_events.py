@@ -131,6 +131,51 @@ class TestOrderStream:
         assert order.price == Decimal("100")
         assert order.updated_at == datetime.fromtimestamp(BASE_MS / 1000, tz=UTC)
 
+    def test_okx_stream_id_is_rewritten_to_the_dashed_uuid(self) -> None:
+        venue_id = "0123abcd0123abcd0123abcd0123abcd"
+        entry = order_entry(
+            clientOrderId=venue_id,
+            status=None,
+            info={"clOrdId": venue_id, "state": "live", "ordType": "limit"},
+        )
+
+        order = order_from_stream(
+            entry,
+            instrument=BTC_USD_SWAP,
+            fallback_time=FALLBACK,
+            exchange_id="okx",
+        )
+
+        assert order is not None
+        assert order.client_order_id == "0123abcd-0123-abcd-0123-abcd0123abcd"
+        assert order.status is OrderStatus.OPEN
+
+    def test_okx_trigger_stream_is_a_stop_order(self) -> None:
+        venue_id = "0123abcd0123abcd0123abcd0123abcd"
+        entry = order_entry(
+            type="market",
+            price=None,
+            status=None,
+            info={
+                "algoClOrdId": venue_id,
+                "state": "live",
+                "ordType": "trigger",
+                "triggerPx": "90",
+            },
+        )
+
+        order = order_from_stream(
+            entry,
+            instrument=BTC_USD_SWAP,
+            fallback_time=FALLBACK,
+            exchange_id="okx",
+        )
+
+        assert order is not None
+        assert order.client_order_id == "0123abcd-0123-abcd-0123-abcd0123abcd"
+        assert order.order_type is OrderType.STOP
+        assert order.stop_price == Decimal("90")
+
     def test_protection_order_is_not_a_user_order(self) -> None:
         entry = order_entry(takeProfitPrice="110")
 

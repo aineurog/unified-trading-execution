@@ -1072,7 +1072,12 @@ class CcxtAdapter(Adapter):
                 )
                 continue
             try:
-                order = order_from_stream(entry, instrument=instrument, fallback_time=utc_now())
+                order = order_from_stream(
+                    entry,
+                    instrument=instrument,
+                    fallback_time=utc_now(),
+                    exchange_id=self._exchange_id,
+                )
             except PlatformError:
                 logger.exception("Skipping malformed CCXT stream order: %s", entry)
                 continue

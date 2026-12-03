@@ -51,8 +51,9 @@ Not certified:
 - `PROTECTION`: attached take profit and stop loss are separate algo orders and
   are not modeled.
 - `TRAILING`: no position scoped trailing evidence.
-- `STREAMS`: private websockets are not validated against the venue, so the
-  client stays on `ccxt.async_support`.
+- `STREAMS`: the supervisor is covered by deterministic tests, but no demo venue
+  run is recorded, so the client stays on `ccxt.async_support`. Run the harness
+  with `--streams` to produce that evidence.
 
 ## Environment
 
@@ -147,6 +148,28 @@ absent. Any lookup failure raises, so an incomplete search is never reported as
 absence. A snapshot is returned only when the echoed client order id matches the
 submission.
 
+## Private streams
+
+The supervisor is implemented and pinned by unit tests, and the demo harness can
+validate it. Until a recorded run proves it, the shipped profile does not
+certify `STREAMS` and builds `ccxt.async_support`.
+
+When enabled, one task per channel supervises orders, fills, balance, and
+positions. A failed channel retries with capped backoff and never stops the
+others. The stream is reported disconnected on the first failure; after every
+channel delivers again the adapter re-seeds open orders, re-reads fills since the
+loss, and only then reports the stream connected, so a gap repair precedes the
+current state.
+
+A streamed order reuses the REST translator, so the 32 character venue client id
+is rewritten to the dashed UUID and the raw OKX `state` drives the status. An
+older update, or an exact duplicate for the same identity, is dropped; a changed
+snapshot at an equal millisecond timestamp is accepted. Currencies absent from a
+partial balance snapshot are not reported as zero.
+
+Trigger order updates are not streamed. A trigger that fires mid run is
+reconciled by the REST path and by the recovery repair, not by the order watch.
+
 ## Recorded demo run
 
 Run on 2026-12-03 by the operator against the OKX demo venue, with the pinned
@@ -182,9 +205,16 @@ A fired trigger fill was not exercised, because it needs market movement. The
 `linkedAlgoOrd` join is covered by deterministic tests and stays a separate
 venue step when a trigger fires during a run.
 
+A `--streams` pass has not been recorded yet. Its output is the evidence still
+needed to add `STREAMS` to the certified set.
+
 ## Remaining promotion steps
 
 To move this profile past `sandbox_validated`:
 
-1. Sign off on the recorded demo run and the documented limitations.
-2. Promote to `certified` and keep the record with the release.
+1. Run `python packages/adapter-ccxt/conformance/okx_swap_linear_demo.py
+   --streams` against the demo account and record the result here.
+2. Certify `STREAMS` in the shipped allowlist when that run passes, and update
+   the capability matrix and tests.
+3. Sign off on the recorded demo run and the documented limitations.
+4. Promote to `certified` and keep the record with the release.

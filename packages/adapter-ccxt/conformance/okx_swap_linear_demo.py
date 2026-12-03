@@ -10,6 +10,7 @@ It reads credentials from the environment and never prints them:
 The account must be in net position mode, which is the only mode the profile
 permits. Read only by default. Pass ``--execute`` to place and cancel orders;
 add ``--market-order`` to place a small market order so a fill can be joined.
+Pass ``--streams`` to validate private streams against a candidate profile.
 
 Every step prints one ``PASS``, ``FAIL``, or ``SKIP`` line. The exit code is
 non zero when any check fails. Resting orders are cancelled on exit.
@@ -22,6 +23,7 @@ import asyncio
 import os
 import sys
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -29,7 +31,21 @@ from typing import Any
 from unified_trading_execution.ccxt import CcxtAdapter, CcxtConfig, CcxtEnvironment
 from unified_trading_execution.ccxt.markets import instrument_from_market
 from unified_trading_execution.ccxt.probe import probe_ccxt
-from unified_trading_execution.ccxt.profiles import CcxtMarketType
+from unified_trading_execution.ccxt.profiles import (
+    CcxtMarketType,
+    CcxtProfileRegistry,
+    CertificationStatus,
+    ExchangeProfileKey,
+    ProfileCapability,
+    ProfileCertification,
+)
+from unified_trading_execution.events import (
+    BalanceUpdateEvent,
+    EventBus,
+    FillEvent,
+    OrderStatusEvent,
+    PositionUpdateEvent,
+)
 from unified_trading_execution.types.enums import OrderSide, OrderStatus, OrderType, TimeInForce
 from unified_trading_execution.types.instrument import Instrument
 from unified_trading_execution.types.order import (
@@ -48,6 +64,17 @@ _PREFERRED_SYMBOLS = (
     "ADA/USDT:USDT",
     "SOL/USDT:USDT",
     "BTC/USDT:USDT",
+)
+
+_STREAM_CANDIDATE_CAPABILITIES = frozenset(
+    {
+        ProfileCapability.ORDER_TYPES,
+        ProfileCapability.CLIENT_ORDER_ID,
+        ProfileCapability.POSITION_IDENTITY,
+        ProfileCapability.RECONCILIATION,
+        ProfileCapability.MARKET_DATA,
+        ProfileCapability.STREAMS,
+    }
 )
 
 
@@ -79,6 +106,75 @@ def _error(exc: BaseException) -> str:
     if len(text) > 300:
         text = text[:297] + "..."
     return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
+class _StreamCollector:
+    """Record the normalized events the adapter publishes on its event bus."""
+
+    def __init__(self, bus: EventBus) -> None:
+        self.orders: list[OrderStatusEvent] = []
+        self.fills: list[FillEvent] = []
+        self.balances: list[BalanceUpdateEvent] = []
+        self.positions: list[PositionUpdateEvent] = []
+        bus.subscribe(OrderStatusEvent, self.orders.append)
+        bus.subscribe(FillEvent, self.fills.append)
+        bus.subscribe(BalanceUpdateEvent, self.balances.append)
+        bus.subscribe(PositionUpdateEvent, self.positions.append)
+
+    def order_statuses(self, client_order_id: str) -> list[OrderStatus]:
+        return [
+            event.order.status
+            for event in self.orders
+            if event.order.client_order_id == client_order_id
+        ]
+
+    def fill_ids(self, client_order_id: str) -> list[str]:
+        return [
+            event.fill.platform_fill_id
+            for event in self.fills
+            if event.fill.client_order_id == client_order_id
+        ]
+
+
+def _candidate_registry() -> CcxtProfileRegistry:
+    """A local registry that certifies streams for the profile under review.
+
+    The shipped profile keeps streams disabled until this run passes. Passing a
+    local registry lets the harness build ``ccxt.pro`` without changing the
+    shipped allowlist before the evidence exists.
+    """
+    key = ExchangeProfileKey("okx", CcxtMarketType.SWAP, "linear", CcxtEnvironment.DEMO)
+    return CcxtProfileRegistry(
+        (
+            ProfileCertification(
+                key=key,
+                status=CertificationStatus.SANDBOX_VALIDATED,
+                capabilities=_STREAM_CANDIDATE_CAPABILITIES,
+                account_modes=frozenset({"net"}),
+                notes="Streams candidate under review.",
+            ),
+        )
+    )
+
+
+async def _wait_for(
+    predicate: Callable[[], bool],
+    *,
+    timeout: float,
+    interval: float = 0.1,
+) -> bool:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if predicate():
+            return True
+        await asyncio.sleep(interval)
+    return predicate()
+
+
+def _status_names(statuses: list[OrderStatus]) -> str:
+    names = ",".join(status.value for status in statuses)
+    return names or "none"
 
 
 def _load_config(report: Report) -> CcxtConfig | None:
@@ -405,6 +501,136 @@ async def _fill_pass(
     )
 
 
+async def _stream_pass(
+    adapter: CcxtAdapter,
+    instrument: Instrument,
+    quantity: Decimal,
+    resting: list[str],
+    collector: _StreamCollector,
+    report: Report,
+) -> None:
+    """Validate private stream delivery with a resting and a market order."""
+    try:
+        ticker = await adapter.fetch_ticker(instrument)
+    except Exception as exc:
+        report.check("stream.ticker", False, _error(exc))
+        return
+    mid = _mid_price(ticker)
+    if mid is None or mid <= 0:
+        report.check("stream.ticker", False, "no mid, last, or mark price")
+        return
+    report.info("stream.ticker", f"mid={mid}")
+    report.check("stream.connected", adapter.streams_connected, "supervisor running")
+
+    limit = UnifiedOrder(
+        instrument=instrument,
+        order_type=OrderType.LIMIT,
+        side=OrderSide.BUY,
+        quantity=quantity,
+        time_in_force=TimeInForce.GTC,
+        client_order_id=str(uuid.uuid4()),
+        price=mid * Decimal("0.97"),
+    )
+    limit_id = limit.client_order_id or ""
+    resting.append(limit_id)
+    try:
+        await adapter.place_order(limit)
+    except Exception as exc:
+        report.check("stream.order_place", False, _error(exc))
+        return
+    opened = await _wait_for(
+        lambda: OrderStatus.OPEN in collector.order_statuses(limit_id), timeout=20
+    )
+    report.check(
+        "stream.order_open",
+        opened,
+        f"statuses={_status_names(collector.order_statuses(limit_id))}",
+    )
+
+    try:
+        await adapter.cancel_order(limit_id)
+    except Exception as exc:
+        report.check("stream.order_cancel", False, _error(exc))
+    else:
+        resting.remove(limit_id)
+        cancelled = await _wait_for(
+            lambda: OrderStatus.CANCELLED in collector.order_statuses(limit_id), timeout=20
+        )
+        report.check(
+            "stream.order_cancel",
+            cancelled,
+            f"statuses={_status_names(collector.order_statuses(limit_id))}",
+        )
+
+    buy = UnifiedOrder(
+        instrument=instrument,
+        order_type=OrderType.MARKET,
+        side=OrderSide.BUY,
+        quantity=quantity,
+        time_in_force=TimeInForce.GTC,
+        client_order_id=str(uuid.uuid4()),
+    )
+    try:
+        await adapter.place_order(buy)
+    except Exception as exc:
+        report.check("stream.market_place", False, _error(exc))
+        return
+    buy_id = buy.client_order_id or ""
+    filled = await _wait_for(
+        lambda: OrderStatus.FILLED in collector.order_statuses(buy_id), timeout=20
+    )
+    report.check(
+        "stream.order_filled",
+        filled,
+        f"statuses={_status_names(collector.order_statuses(buy_id))}",
+    )
+    seen_fill = await _wait_for(lambda: bool(collector.fill_ids(buy_id)), timeout=20)
+    fill_ids = collector.fill_ids(buy_id)
+    report.check(
+        "stream.fill",
+        seen_fill,
+        f"platform_fill_id={fill_ids[0] if fill_ids else None}",
+    )
+
+    positioned = await _wait_for(lambda: bool(collector.positions), timeout=20)
+    report.check("stream.position", positioned, f"updates={len(collector.positions)}")
+
+    close = UnifiedOrder(
+        instrument=instrument,
+        order_type=OrderType.MARKET,
+        side=OrderSide.SELL,
+        quantity=quantity,
+        time_in_force=TimeInForce.GTC,
+        client_order_id=str(uuid.uuid4()),
+        reduce_only=True,
+    )
+    try:
+        await adapter.place_order(close)
+    except Exception as exc:
+        report.check("stream.close_place", False, _error(exc))
+        return
+    close_id = close.client_order_id or ""
+    close_filled = await _wait_for(
+        lambda: OrderStatus.FILLED in collector.order_statuses(close_id), timeout=20
+    )
+    report.check(
+        "stream.close_filled",
+        close_filled,
+        f"statuses={_status_names(collector.order_statuses(close_id))}",
+    )
+    close_seen = await _wait_for(lambda: bool(collector.fill_ids(close_id)), timeout=20)
+    close_fill_ids = collector.fill_ids(close_id)
+    report.check(
+        "stream.close_fill",
+        close_seen,
+        f"platform_fill_id={close_fill_ids[0] if close_fill_ids else None}",
+    )
+
+    balanced = await _wait_for(lambda: bool(collector.balances), timeout=20)
+    report.check("stream.balance", balanced, f"updates={len(collector.balances)}")
+    report.check("stream.still_connected", adapter.streams_connected, "supervisor running")
+
+
 async def _cleanup(adapter: CcxtAdapter, client_order_ids: list[str], report: Report) -> None:
     for client_order_id in reversed(client_order_ids):
         try:
@@ -420,7 +646,13 @@ async def _run(args: argparse.Namespace) -> int:
     if config is None:
         return report.exit_code
 
-    adapter = CcxtAdapter(config)
+    collector: _StreamCollector | None = None
+    if args.streams:
+        bus = EventBus()
+        collector = _StreamCollector(bus)
+        adapter = CcxtAdapter(config, event_bus=bus, profile_registry=_candidate_registry())
+    else:
+        adapter = CcxtAdapter(config)
     resting: list[str] = []
     try:
         try:
@@ -443,6 +675,12 @@ async def _run(args: argparse.Namespace) -> int:
                 report.info(f"probe.{row['check']}", f"{row['status']} {row['detail']}")
 
         await _read_account(adapter, report)
+
+        if args.streams:
+            assert collector is not None
+            await _stream_pass(adapter, instrument, args.quantity, resting, collector, report)
+            await _read_account(adapter, report)
+            return report.exit_code
 
         if not args.execute:
             report.skip("order_pass", "read only; pass --execute to place and cancel orders")
@@ -515,6 +753,11 @@ def main(argv: list[str] | None = None) -> int:
         "--market-order",
         action="store_true",
         help="place a small market order and confirm a fill joins; implies --execute",
+    )
+    parser.add_argument(
+        "--streams",
+        action="store_true",
+        help="validate private streams for a candidate profile; places and cancels orders",
     )
     args = parser.parse_args(argv)
     if args.market_order:

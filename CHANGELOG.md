@@ -36,7 +36,9 @@ versioning once it reaches a stable API.
   position watches with per identity dedup, capped reconnect backoff, and a
   REST gap repair before the stream is announced as current. A profile without
   that evidence stays on REST and reports streams as unavailable; there is no
-  silent polling fallback.
+  silent polling fallback. A streamed order reuses the REST translator with the
+  venue exchange id, so an OKX streamed order rejoins the dashed client id and
+  raw status.
 - CCXT error mapping into the core hierarchy, rate limit provenance tiers, and
   a test harness at `packages/adapter-ccxt`.
 - A catalog inventory in `packages/adapter-ccxt/certifications/README.md` that
@@ -48,8 +50,10 @@ versioning once it reaches a stable API.
 - An operator run demo conformance harness at
   `packages/adapter-ccxt/conformance/okx_swap_linear_demo.py`. It is read only
   by default and, with `--execute`, places, reads back, recovers, and cancels an
-  OKX demo regular limit order and trigger order. Credentials are read from the
-  environment and never printed.
+  OKX demo regular limit order and trigger order. With `--streams` it also
+  validates the private stream supervisor under a candidate profile, without
+  changing the shipped allowlist. Credentials are read from the environment and
+  never printed.
 
 ### Changed
 
@@ -59,6 +63,9 @@ versioning once it reaches a stable API.
 
 ### Fixed
 
+- OKX streamed orders reuse the REST translator with the venue identity, so the
+  32 character client id is rewritten to the dashed UUID and the raw `state`
+  drives the status instead of being read from an absent CCXT field.
 - OKX fills and orders history pagination now caps `maxEntriesPerRequest` at
   100. CCXT's dynamic pagination defaults to 1000 entries per request, and the
   OKX history endpoints reject that with `51000` (parameter limit error), so

@@ -48,13 +48,21 @@ def order_from_stream(
     *,
     instrument: Instrument,
     fallback_time: datetime,
+    exchange_id: str | None = None,
 ) -> OrderRecord | None:
     """Translate one streamed order without diverging from the REST path.
 
+    ``exchange_id`` selects the venue specific client order id rewrite and raw
+    status field, so a streamed OKX order joins the same record as a REST read.
     ``None`` means the entry is a protection order this profile cannot
     represent, matching :func:`translate_open_order`.
     """
-    return translate_open_order(entry, instrument=instrument, fallback_time=fallback_time)
+    return translate_open_order(
+        entry,
+        instrument=instrument,
+        fallback_time=fallback_time,
+        exchange_id=exchange_id,
+    )
 
 
 def fill_from_stream(

@@ -22,6 +22,7 @@ import unified_trading_execution.ccxt.adapter as adapter_module
 from unified_trading_execution.ccxt.adapter import CcxtAdapter
 from unified_trading_execution.ccxt.config import CcxtConfig
 from unified_trading_execution.ccxt.profiles import (
+    CcxtEnvironment,
     CcxtMarketType,
     CcxtProfileRegistry,
     CertificationStatus,
@@ -69,6 +70,28 @@ SPOT_MARKET: dict[str, Any] = {
 }
 
 ALL_CAPABILITIES = frozenset(ProfileCapability)
+
+OKX_LINEAR_DEMO = ExchangeProfileKey("okx", CcxtMarketType.SWAP, "linear", CcxtEnvironment.DEMO)
+OKX_VENUE_CLIENT_ID = "0123abcd0123abcd0123abcd0123abcd"
+OKX_SWAP_MARKET: dict[str, Any] = {
+    "id": "BTC-USD-SWAP",
+    "symbol": "BTC/USD:USD",
+    "base": "BTC",
+    "quote": "USD",
+    "settle": "USD",
+    "type": "swap",
+    "spot": False,
+    "swap": True,
+    "future": False,
+    "active": True,
+    "contract": True,
+    "contractSize": 1,
+    "linear": True,
+    "inverse": False,
+    "expiry": None,
+    "precision": {"amount": 0.001, "price": 0.5},
+    "limits": {"amount": {"min": 0.001, "max": None}, "price": {"min": None, "max": None}},
+}
 
 
 def order_entry(**overrides: object) -> dict[str, Any]:
@@ -120,6 +143,7 @@ class FakeProExchange:
         self.precisionMode = 4
         self.timeframes = {"1m": "1m"}
         self.closed = False
+        self.sandbox: bool | None = None
         self.watch_calls: list[str] = []
         self.cancelled = 0
         self.rest_calls: list[tuple[str, object]] = []
@@ -134,6 +158,9 @@ class FakeProExchange:
 
     async def load_markets(self) -> None:
         pass
+
+    def set_sandbox_mode(self, enabled: bool) -> None:
+        self.sandbox = enabled
 
     async def close(self) -> None:
         self.closed = True
@@ -199,6 +226,15 @@ class RecordingFactory:
     def __call__(self, parameters: Mapping[str, Any]) -> FakeProExchange:
         instance = FakeProExchange(parameters)
         self.instances.append(instance)
+        return instance
+
+
+class OkxRecordingFactory(RecordingFactory):
+    """A factory whose fake client loads a linear swap market."""
+
+    def __call__(self, parameters: Mapping[str, Any]) -> FakeProExchange:
+        instance = super().__call__(parameters)
+        instance.markets = {OKX_SWAP_MARKET["symbol"]: dict(OKX_SWAP_MARKET)}
         return instance
 
 
@@ -441,5 +477,58 @@ async def test_profile_without_stream_evidence_uses_the_rest_client(
         assert factory.instances
         assert factory.instances[0].watch_calls == []
         assert adapter.streams_connected is False
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.usefixtures("fast_backoff")
+async def test_okx_streamed_order_joins_the_rest_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = OkxRecordingFactory()
+    monkeypatch.setattr(ccxt_pro, "okx", factory)
+    bus = EventBus()
+    orders: list[OrderStatusEvent] = []
+    bus.subscribe(OrderStatusEvent, orders.append)
+    registry = CcxtProfileRegistry(
+        (
+            ProfileCertification(
+                key=OKX_LINEAR_DEMO,
+                status=CertificationStatus.MOCK_TESTED,
+                capabilities=ALL_CAPABILITIES,
+            ),
+        )
+    )
+    adapter = CcxtAdapter(
+        CcxtConfig(
+            "okx",
+            market_type=CcxtMarketType.SWAP,
+            subtype="linear",
+            environment=CcxtEnvironment.DEMO,
+            account_mode="net",
+        ),
+        event_bus=bus,
+        profile_registry=registry,
+    )
+
+    await adapter.connect()
+    try:
+        exchange = factory.instances[0]
+        assert exchange.sandbox is True
+        await wait_until(lambda: len(exchange.watch_calls) >= 4)
+        assert set(exchange.watch_calls) == {"orders", "trades", "balance", "positions"}
+
+        exchange.queues["orders"].put_nowait(
+            order_entry(
+                symbol="BTC/USD:USD",
+                clientOrderId=OKX_VENUE_CLIENT_ID,
+                status=None,
+                info={"clOrdId": OKX_VENUE_CLIENT_ID, "state": "live", "ordType": "limit"},
+            )
+        )
+        await wait_until(lambda: bool(orders))
+
+        assert orders[0].order.client_order_id == "0123abcd-0123-abcd-0123-abcd0123abcd"
+        assert orders[0].order.status is OrderStatus.OPEN
     finally:
         await adapter.disconnect()

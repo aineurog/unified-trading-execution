@@ -504,7 +504,9 @@ them on only when it certifies `STREAMS`; the adapter then builds the client
 from `ccxt.pro` instead of `ccxt.async_support`. A profile without that evidence
 stays on the REST client and reports stream methods as unavailable. No shipped
 profile certifies `STREAMS` today, so streams are unavailable in the default
-allowlist.
+allowlist. The OKX demo conformance harness can exercise the supervisor with
+`--streams` under a local candidate profile; a recorded run is the evidence
+needed before the shipped entry certifies `STREAMS`.
 
 The supervisor runs one task per channel the pinned class exposes:
 
@@ -517,7 +519,10 @@ The supervisor runs one task per channel the pinned class exposes:
 
 Orders and fills are the minimum; without both watch methods no supervisor
 starts and the capability matrix keeps streams denied. Stream translations reuse
-the REST path, so a live update and a snapshot cannot disagree about a field.
+the REST path, so a live update and a snapshot cannot disagree about a field. For
+a venue such as OKX the translation also carries the venue exchange id, so a
+streamed order rejoins the same dashed client order id and raw status as a REST
+read.
 
 Updates are deduplicated per identity. A record older than the last applied one
 for the same order, position leg, or currency is stale and dropped; an exact
