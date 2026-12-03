@@ -382,6 +382,21 @@ async def test_vendor_rejection_surfaces_as_invalid_order(factory: RecordingFact
         await adapter.place_order(make_order(OrderType.MARKET))
 
 
+async def test_create_response_without_state_is_pending(factory: RecordingFactory) -> None:
+    adapter, exchange = await connected(factory)
+    # The OKX create reply carries clOrdId, ordId, sCode, sMsg, and tag but no
+    # state, so the immediate status is PENDING by design.
+    exchange.create_response = {
+        "id": ALGO_ORDER_ID,
+        "info": {"sCode": "0", "sMsg": "", "clOrdId": OKX_CLIENT_ORDER_ID},
+    }
+
+    result = await adapter.place_order(make_order(OrderType.LIMIT))
+
+    assert result.status is OrderStatus.PENDING
+    assert result.platform_order_id == ALGO_ORDER_ID
+
+
 # ---------------------------------------------------------------------------
 # Lookup, cancel, recovery
 # ---------------------------------------------------------------------------
@@ -489,6 +504,9 @@ async def test_recovery_absence_within_the_window_is_authoritative(
     canceled_calls = [params for name, params in exchange.calls if name == "fetch_canceled_orders"]
     assert canceled_calls
     assert all("paginate" not in params for params in canceled_calls)
+    closed_calls = [params for name, params in exchange.calls if name == "fetch_closed_orders"]
+    assert closed_calls
+    assert all(call["maxEntriesPerRequest"] == 100 for call in closed_calls)
 
 
 async def test_recovery_older_than_the_history_window_is_indeterminate(
@@ -573,7 +591,7 @@ async def test_fills_join_a_fired_trigger_through_the_linked_algo(
     assert set(fills) == {CLIENT_ORDER_ID}
     assert fills[CLIENT_ORDER_ID][0].platform_fill_id == "T-1"
     trade_call = next(params for name, params in exchange.calls if name == "fetch_my_trades")
-    assert trade_call == {"paginate": True}
+    assert trade_call == {"paginate": True, "maxEntriesPerRequest": 100}
 
 
 async def test_unjoinable_okx_fill_keeps_a_namespaced_key(

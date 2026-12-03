@@ -187,7 +187,7 @@ async def _place_and_cancel(
         return None
     report.check(
         f"{label}.place",
-        result.status in (OrderStatus.OPEN, OrderStatus.PARTIALLY_FILLED),
+        result.status in (OrderStatus.PENDING, OrderStatus.OPEN, OrderStatus.PARTIALLY_FILLED),
         f"status={result.status.value} id={result.platform_order_id}",
     )
 
@@ -198,8 +198,14 @@ async def _place_and_cancel(
         found = None
     report.check(
         f"{label}.lookup",
-        found is not None and result.platform_order_id in (None, found.platform_order_id),
-        f"found={found is not None} id={found.platform_order_id if found else None}",
+        found is not None
+        and result.platform_order_id in (None, found.platform_order_id)
+        and found.status in (OrderStatus.OPEN, OrderStatus.PARTIALLY_FILLED),
+        (
+            f"found={found is not None} "
+            f"status={found.status.value if found else None} "
+            f"id={found.platform_order_id if found else None}"
+        ),
     )
 
     try:
@@ -272,6 +278,39 @@ async def _read_account(adapter: CcxtAdapter, report: Report) -> None:
         report.info("positions", f"open_legs={len(positions)}")
 
 
+async def _await_status(
+    adapter: CcxtAdapter,
+    client_order_id: str | None,
+    accepted: tuple[OrderStatus, ...],
+    *,
+    label: str,
+    report: Report,
+    attempts: int = 10,
+) -> OrderResult | None:
+    """Poll a submitted order until its read back reaches an accepted status.
+
+    A market order create response carries no venue state, so the placement
+    result is ``PENDING`` by design. The read back is what proves the fill.
+    """
+    if not client_order_id:
+        report.check(label, False, "order has no client order id")
+        return None
+    last: OrderResult | None = None
+    for attempt in range(attempts):
+        try:
+            last = await adapter.get_order_by_client_id(client_order_id)
+        except Exception as exc:
+            report.check(label, False, _error(exc))
+            return None
+        if last is not None and last.status in accepted:
+            report.check(label, True, f"status={last.status.value}")
+            return last
+        if attempt + 1 < attempts:
+            await asyncio.sleep(1)
+    report.check(label, False, f"status={last.status.value if last else None}")
+    return last
+
+
 async def _fill_pass(
     adapter: CcxtAdapter,
     instrument: Instrument,
@@ -295,8 +334,21 @@ async def _fill_pass(
         return
     report.check(
         "fill.market_place",
-        result.status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED),
+        result.status
+        in (
+            OrderStatus.PENDING,
+            OrderStatus.OPEN,
+            OrderStatus.PARTIALLY_FILLED,
+            OrderStatus.FILLED,
+        ),
         f"status={result.status.value} id={result.platform_order_id}",
+    )
+    await _await_status(
+        adapter,
+        order.client_order_id,
+        (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED),
+        label="fill.market_status",
+        report=report,
     )
 
     fills: dict[str, Any] = {}
@@ -335,8 +387,21 @@ async def _fill_pass(
         return
     report.check(
         "fill.close",
-        closed.status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED),
+        closed.status
+        in (
+            OrderStatus.PENDING,
+            OrderStatus.OPEN,
+            OrderStatus.PARTIALLY_FILLED,
+            OrderStatus.FILLED,
+        ),
         f"status={closed.status.value} id={closed.platform_order_id}",
+    )
+    await _await_status(
+        adapter,
+        close.client_order_id,
+        (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED),
+        label="fill.close_status",
+        report=report,
     )
 
 

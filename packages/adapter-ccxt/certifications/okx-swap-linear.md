@@ -98,7 +98,10 @@ Rejected before any venue call:
 
 A rejected submission surfaces the venue `sCode` and `sMsg` as
 `InvalidOrderError`, because OKX returns a rejected order object instead of
-raising.
+raising. An accepted create reply carries no `state`, only the client order id,
+order id, and code, so `place_order` reports `PENDING`; the next read back
+reports the venue state as `OPEN`. The conformance harness accepts `PENDING` at
+placement and proves the working and filled states through the read back.
 
 ## Client order IDs
 
@@ -127,6 +130,11 @@ restart.
   order, which joins to the parent through `linkedAlgoOrd` and the algo id
   listing. An unjoinable trade keeps a namespaced key and still reconciles by
   `platform_fill_id`.
+- Both paginated history calls pin `maxEntriesPerRequest` to 100. CCXT's
+  `fetch_paginated_call_dynamic` defaults it to 1000, and the OKX fills and
+  orders history endpoints reject a larger `limit` with `51000` (parameter
+  limit error). The cap is set through the call params because that is how the
+  public `fetch_my_trades` and `fetch_closed_orders` methods forward it.
 
 ## Recovery
 

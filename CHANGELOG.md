@@ -56,6 +56,13 @@ versioning once it reaches a stable API.
   cover the `ccxt` extra. A new CCXT guide documents configuration, the profile
   model, capability reporting, the probe, and the upgrade procedure.
 
+### Fixed
+
+- OKX fills and orders history pagination now caps `maxEntriesPerRequest` at
+  100. CCXT's dynamic pagination defaults to 1000 entries per request, and the
+  OKX history endpoints reject that with `51000` (parameter limit error), so
+  fills reads failed on a live demo account.
+
 ### Notes
 
 - No shipped CCXT profile is enabled for live funds. Kraken spot is a

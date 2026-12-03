@@ -147,6 +147,12 @@ _OKX_ALGO_ORDER_TYPES = frozenset(
     {"trigger", "conditional", "oco", "move_order_stop", "iceberg", "twap"}
 )
 
+# The OKX fills history and orders history endpoints cap ``limit`` at 100. CCXT's
+# ``fetch_paginated_call_dynamic`` defaults ``maxEntriesPerRequest`` to 1000 when
+# it is omitted, and the venue then rejects the request with 51000. Pin the cap
+# explicitly so dynamic pagination never asks for more than the venue allows.
+_OKX_MAX_ENTRIES_PER_REQUEST = 100
+
 OHLCV_PAGE_SIZE = 500
 MAX_OHLCV_PAGES = 20
 
@@ -780,7 +786,15 @@ class CcxtAdapter(Adapter):
         if self._is_okx:
             response = await self._call(
                 "fetch_my_trades",
-                lambda: client.fetch_my_trades(None, since_ms, None, {"paginate": True}),
+                lambda: client.fetch_my_trades(
+                    None,
+                    since_ms,
+                    None,
+                    {
+                        "paginate": True,
+                        "maxEntriesPerRequest": _OKX_MAX_ENTRIES_PER_REQUEST,
+                    },
+                ),
             )
             if not isinstance(response, (list, tuple)):
                 raise PlatformError("CCXT fetch_my_trades did not return a list")
@@ -1793,7 +1807,11 @@ class CcxtAdapter(Adapter):
         trigger: bool,
         since_ms: int,
     ) -> list[Mapping[str, object]]:
-        params: dict[str, object] = {"instType": self._okx_inst_type(), "paginate": True}
+        params: dict[str, object] = {
+            "instType": self._okx_inst_type(),
+            "paginate": True,
+            "maxEntriesPerRequest": _OKX_MAX_ENTRIES_PER_REQUEST,
+        }
         if trigger:
             params["trigger"] = True
         response = await self._call(
