@@ -52,11 +52,11 @@ class TestShippedEnablement:
                 ProfileCapability.POSITION_IDENTITY,
                 ProfileCapability.RECONCILIATION,
                 ProfileCapability.MARKET_DATA,
+                ProfileCapability.STREAMS,
             }
         )
         assert not okx.certifies(ProfileCapability.PROTECTION)
         assert not okx.certifies(ProfileCapability.TRAILING)
-        assert not okx.certifies(ProfileCapability.STREAMS)
 
 
 class TestCatalogChanges:

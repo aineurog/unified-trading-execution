@@ -39,6 +39,9 @@ versioning once it reaches a stable API.
   silent polling fallback. A streamed order reuses the REST translator with the
   venue exchange id, so an OKX streamed order rejoins the dashed client id and
   raw status.
+- OKX linear swaps in the demo environment now certify `STREAMS`. A recorded demo
+  run proved order, cancel, fill, position, and balance delivery over `ccxt.pro`,
+  and the capability matrix reports streams only while the supervisor runs.
 - CCXT error mapping into the core hierarchy, rate limit provenance tiers, and
   a test harness at `packages/adapter-ccxt`.
 - A catalog inventory in `packages/adapter-ccxt/certifications/README.md` that
@@ -51,9 +54,8 @@ versioning once it reaches a stable API.
   `packages/adapter-ccxt/conformance/okx_swap_linear_demo.py`. It is read only
   by default and, with `--execute`, places, reads back, recovers, and cancels an
   OKX demo regular limit order and trigger order. With `--streams` it also
-  validates the private stream supervisor under a candidate profile, without
-  changing the shipped allowlist. Credentials are read from the environment and
-  never printed.
+  validates the private stream supervisor for the shipped profile. Credentials
+  are read from the environment and never printed.
 
 ### Changed
 
@@ -86,9 +88,9 @@ versioning once it reaches a stable API.
   unsupported. Calls raise `NotImplementedError` instead of reporting a false
   absence. Synthetic trailing is unavailable because it needs position
   protection.
-- Private streams are implemented but no shipped profile certifies `STREAMS`,
-  so they are unavailable in the default allowlist until the first profile is
-  validated against a venue.
+- Private streams are implemented, and the OKX demo profile certifies `STREAMS`
+  after the recorded demo run. Other shipped profiles keep streams unavailable,
+  and streams never downgrade silently to polling.
 
 ## [0.0.4] — 2026-12-01
 

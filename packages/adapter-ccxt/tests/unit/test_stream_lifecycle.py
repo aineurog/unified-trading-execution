@@ -49,6 +49,15 @@ BTC_USD_SPOT = Instrument(
     platform_symbol="BTC/USD",
 )
 
+BTC_USD_SWAP = Instrument(
+    symbol="BTC",
+    quote_currency="USD",
+    asset_class=AssetClass.FUTURES,
+    currency="USD",
+    multiplier=1,
+    platform_symbol="BTC/USD:USD",
+)
+
 SPOT_MARKET: dict[str, Any] = {
     "id": "XXBTZUSD",
     "symbol": "BTC/USD",
@@ -532,3 +541,37 @@ async def test_okx_streamed_order_joins_the_rest_record(
         assert orders[0].order.status is OrderStatus.OPEN
     finally:
         await adapter.disconnect()
+
+
+@pytest.mark.usefixtures("fast_backoff")
+async def test_shipped_okx_profile_starts_streams(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = OkxRecordingFactory()
+    monkeypatch.setattr(ccxt_pro, "okx", factory)
+
+    def forbidden(_parameters: Mapping[str, Any]) -> Any:
+        raise AssertionError("the shipped OKX profile must build ccxt.pro, not ccxt.async_support")
+
+    monkeypatch.setattr(ccxt_async, "okx", forbidden)
+    adapter = CcxtAdapter(
+        CcxtConfig(
+            "okx",
+            market_type=CcxtMarketType.SWAP,
+            subtype="linear",
+            environment=CcxtEnvironment.DEMO,
+            account_mode="net",
+        )
+    )
+
+    await adapter.connect()
+    try:
+        exchange = factory.instances[0]
+        await wait_until(lambda: len(exchange.watch_calls) >= 4)
+        assert set(exchange.watch_calls) == {"orders", "trades", "balance", "positions"}
+        assert adapter.streams_connected is True
+        assert adapter.capability_matrix(BTC_USD_SWAP).supports(ProfileCapability.STREAMS) is True
+    finally:
+        await adapter.disconnect()
+
+    assert adapter.capability_matrix(BTC_USD_SWAP).supports(ProfileCapability.STREAMS) is False

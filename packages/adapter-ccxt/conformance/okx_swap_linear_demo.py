@@ -10,7 +10,7 @@ It reads credentials from the environment and never prints them:
 The account must be in net position mode, which is the only mode the profile
 permits. Read only by default. Pass ``--execute`` to place and cancel orders;
 add ``--market-order`` to place a small market order so a fill can be joined.
-Pass ``--streams`` to validate private streams against a candidate profile.
+Pass ``--streams`` to validate private streams for the shipped profile.
 
 Every step prints one ``PASS``, ``FAIL``, or ``SKIP`` line. The exit code is
 non zero when any check fails. Resting orders are cancelled on exit.
@@ -31,14 +31,7 @@ from typing import Any
 from unified_trading_execution.ccxt import CcxtAdapter, CcxtConfig, CcxtEnvironment
 from unified_trading_execution.ccxt.markets import instrument_from_market
 from unified_trading_execution.ccxt.probe import probe_ccxt
-from unified_trading_execution.ccxt.profiles import (
-    CcxtMarketType,
-    CcxtProfileRegistry,
-    CertificationStatus,
-    ExchangeProfileKey,
-    ProfileCapability,
-    ProfileCertification,
-)
+from unified_trading_execution.ccxt.profiles import CcxtMarketType
 from unified_trading_execution.events import (
     BalanceUpdateEvent,
     EventBus,
@@ -64,17 +57,6 @@ _PREFERRED_SYMBOLS = (
     "ADA/USDT:USDT",
     "SOL/USDT:USDT",
     "BTC/USDT:USDT",
-)
-
-_STREAM_CANDIDATE_CAPABILITIES = frozenset(
-    {
-        ProfileCapability.ORDER_TYPES,
-        ProfileCapability.CLIENT_ORDER_ID,
-        ProfileCapability.POSITION_IDENTITY,
-        ProfileCapability.RECONCILIATION,
-        ProfileCapability.MARKET_DATA,
-        ProfileCapability.STREAMS,
-    }
 )
 
 
@@ -134,27 +116,6 @@ class _StreamCollector:
             for event in self.fills
             if event.fill.client_order_id == client_order_id
         ]
-
-
-def _candidate_registry() -> CcxtProfileRegistry:
-    """A local registry that certifies streams for the profile under review.
-
-    The shipped profile keeps streams disabled until this run passes. Passing a
-    local registry lets the harness build ``ccxt.pro`` without changing the
-    shipped allowlist before the evidence exists.
-    """
-    key = ExchangeProfileKey("okx", CcxtMarketType.SWAP, "linear", CcxtEnvironment.DEMO)
-    return CcxtProfileRegistry(
-        (
-            ProfileCertification(
-                key=key,
-                status=CertificationStatus.SANDBOX_VALIDATED,
-                capabilities=_STREAM_CANDIDATE_CAPABILITIES,
-                account_modes=frozenset({"net"}),
-                notes="Streams candidate under review.",
-            ),
-        )
-    )
 
 
 async def _wait_for(
@@ -650,7 +611,7 @@ async def _run(args: argparse.Namespace) -> int:
     if args.streams:
         bus = EventBus()
         collector = _StreamCollector(bus)
-        adapter = CcxtAdapter(config, event_bus=bus, profile_registry=_candidate_registry())
+        adapter = CcxtAdapter(config, event_bus=bus)
     else:
         adapter = CcxtAdapter(config)
     resting: list[str] = []
@@ -757,7 +718,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--streams",
         action="store_true",
-        help="validate private streams for a candidate profile; places and cancels orders",
+        help="validate private streams for the shipped profile; places and cancels orders",
     )
     args = parser.parse_args(argv)
     if args.market_order:

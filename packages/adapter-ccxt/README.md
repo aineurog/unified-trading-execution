@@ -35,11 +35,10 @@ protection.
 
 Private streams are implemented behind `STREAMS` evidence: a profile that
 certifies them builds the client from `ccxt.pro` and supervises order, fill,
-balance, and position watches with reconnect and REST gap repair. No shipped
-profile certifies `STREAMS` yet, so streams stay unavailable in the default
-allowlist and never downgrade silently to polling. The demo conformance harness
-can exercise the supervisor against a candidate profile with `--streams`; the
-shipped OKX entry stays REST only until that run passes.
+balance, and position watches with reconnect and REST gap repair. OKX linear
+swaps in the demo environment certify `STREAMS` after the recorded demo run; no
+other shipped profile does, and streams never downgrade silently to polling. The
+demo conformance harness validates the supervisor with `--streams`.
 
 ## Installation
 
@@ -110,15 +109,14 @@ python packages/adapter-ccxt/conformance/okx_swap_linear_demo.py --execute
 # Also place a small market order and confirm a fill joins
 python packages/adapter-ccxt/conformance/okx_swap_linear_demo.py --market-order
 
-# Validate private streams against a candidate profile that certifies STREAMS
+# Validate private streams for the shipped profile
 python packages/adapter-ccxt/conformance/okx_swap_linear_demo.py --streams
 ```
 
-The `--streams` pass builds the client from `ccxt.pro` under a local candidate
-registry, then places and cancels orders and confirms that the supervisor
+The `--streams` pass builds the client from `ccxt.pro` under the shipped
+profile, then places and cancels orders and confirms that the supervisor
 publishes the open, cancelled, and filled states, the fill, the position, and
-the balance before the run exits. It does not change the shipped allowlist and
-still places and cancels real demo orders.
+the balance before the run exits. It places and cancels real demo orders.
 
 Every step prints one `PASS`, `FAIL`, or `SKIP` line, and the process exits non
 zero when a check fails. Resting orders are cancelled on exit. Add `--symbol`

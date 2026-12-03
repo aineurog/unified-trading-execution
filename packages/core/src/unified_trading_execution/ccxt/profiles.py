@@ -244,13 +244,15 @@ DEFAULT_PROFILE_REGISTRY = CcxtProfileRegistry(
                     ProfileCapability.POSITION_IDENTITY,
                     ProfileCapability.RECONCILIATION,
                     ProfileCapability.MARKET_DATA,
+                    ProfileCapability.STREAMS,
                 }
             ),
             account_modes=frozenset({"net"}),
             notes=(
                 "OKX linear swaps in the demo environment, net position mode. "
                 "Trigger orders route through the algo endpoint with an algo "
-                "client order id. Validated by the recorded demo conformance run."
+                "client order id. Validated by the recorded demo conformance run, "
+                "including private stream delivery."
             ),
         ),
     )

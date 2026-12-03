@@ -300,7 +300,7 @@ the runtime answer cannot drift apart.
 | Position protection | Explicitly unsupported |
 | Native trailing | Explicitly unsupported |
 | Synthetic trailing | Unavailable: it needs position protection |
-| Private streams | Implemented behind `STREAMS` evidence; no shipped profile certifies it |
+| Private streams | Not certified for this profile |
 
 ### OKX linear swap demo capability answer
 
@@ -314,7 +314,7 @@ the runtime answer cannot drift apart.
 | Position protection | Explicitly unsupported |
 | Native trailing | Explicitly unsupported |
 | Synthetic trailing | Unavailable: it needs position protection |
-| Private streams | Implemented behind `STREAMS` evidence; not certified for this profile |
+| Private streams | Certified; reported only while the supervisor runs |
 
 Position protection and native position scoped trailing are unsupported for
 every reviewed profile today. No profile has proven set, get, and clear
@@ -502,11 +502,10 @@ requested is allowed and is never padded with invented data.
 Private streams are implemented behind evidence, not assumed. A profile turns
 them on only when it certifies `STREAMS`; the adapter then builds the client
 from `ccxt.pro` instead of `ccxt.async_support`. A profile without that evidence
-stays on the REST client and reports stream methods as unavailable. No shipped
-profile certifies `STREAMS` today, so streams are unavailable in the default
-allowlist. The OKX demo conformance harness can exercise the supervisor with
-`--streams` under a local candidate profile; a recorded run is the evidence
-needed before the shipped entry certifies `STREAMS`.
+stays on the REST client and reports stream methods as unavailable. OKX linear
+swaps in the demo environment certify `STREAMS` after the recorded demo run, so
+that profile builds `ccxt.pro`; other shipped profiles stay on the REST client.
+The OKX demo conformance harness validates the supervisor with `--streams`.
 
 The supervisor runs one task per channel the pinned class exposes:
 
@@ -592,12 +591,13 @@ truncated message cross the boundary.
 
 - No shipped profile is enabled for live funds. Kraken spot is a `candidate`.
   OKX linear swaps are usable only in the demo environment and only in net
-  account mode, and have not been validated against the venue.
+  account mode, and are sandbox validated by a recorded demo run.
 - Position protection is unsupported for every reviewed profile.
 - Native position scoped trailing is unsupported. Synthetic trailing is
   unavailable because it needs position protection.
-- Private streams run only for a profile that certifies `STREAMS`, and no
-  shipped profile does. Streams never downgrade silently to polling.
+- Private streams run only for a profile that certifies `STREAMS`. OKX linear
+  swaps in the demo environment certify it; other shipped profiles do not.
+  Streams never downgrade silently to polling.
 - Symbol resolution is exact. Unknown, inactive, and ambiguous markets are
   rejected; the adapter does not guess a market from a similar name.
 - Only Kraken spot and OKX linear swap order mapping is reviewed. Any other

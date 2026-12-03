@@ -60,7 +60,7 @@ class TestShippedAllowlist:
         assert okx.certifies(ProfileCapability.RECONCILIATION)
         assert okx.certifies(ProfileCapability.MARKET_DATA)
         assert not okx.certifies(ProfileCapability.PROTECTION)
-        assert not okx.certifies(ProfileCapability.STREAMS)
+        assert okx.certifies(ProfileCapability.STREAMS)
         assert okx.account_modes == frozenset({"net"})
 
     def test_candidate_profile_is_denied(self) -> None:

@@ -32,6 +32,7 @@ fakes:
 | Client order ID mapping and order request/response translation | `tests/unit/test_orders.py` |
 | Open order, trigger, snapshot, and fill translators | `tests/unit/test_reconciliation.py` |
 | Adapter placement, lookup, cancel, recovery, paging, and fill joins | `tests/unit/test_okx_adapter.py` |
+| Private stream translation, dedup, and supervision | `tests/unit/test_stream_events.py`, `tests/unit/test_stream_lifecycle.py` |
 | Demo environment selection and market defaults | `tests/unit/test_lifecycle.py` |
 | Ticker mark price | `tests/unit/test_market_data.py` |
 | Shipped allowlist entry | `tests/unit/test_profiles.py` |
@@ -45,15 +46,13 @@ Certified:
 - `POSITION_IDENTITY`
 - `RECONCILIATION`
 - `MARKET_DATA`
+- `STREAMS`
 
 Not certified:
 
 - `PROTECTION`: attached take profit and stop loss are separate algo orders and
   are not modeled.
 - `TRAILING`: no position scoped trailing evidence.
-- `STREAMS`: the supervisor is covered by deterministic tests, but no demo venue
-  run is recorded, so the client stays on `ccxt.async_support`. Run the harness
-  with `--streams` to produce that evidence.
 
 ## Environment
 
@@ -150,12 +149,11 @@ submission.
 
 ## Private streams
 
-The supervisor is implemented and pinned by unit tests, and the demo harness can
-validate it. Until a recorded run proves it, the shipped profile does not
-certify `STREAMS` and builds `ccxt.async_support`.
+The supervisor is certified by the recorded demo run, so the shipped profile
+builds `ccxt.pro` and supervises the private channels. The capability matrix
+reports `STREAMS` only while the supervisor is running.
 
-When enabled, one task per channel supervises orders, fills, balance, and
-positions. A failed channel retries with capped backoff and never stops the
+One task per channel supervises orders, fills, balance, and positions. A failed channel retries with capped backoff and never stops the
 others. The stream is reported disconnected on the first failure; after every
 channel delivers again the adapter re-seeds open orders, re-reads fills since the
 loss, and only then reports the stream connected, so a gap repair precedes the
@@ -175,8 +173,9 @@ reconciled by the REST path and by the recovery repair, not by the order watch.
 Run on 2026-12-03 by the operator against the OKX demo venue, with the pinned
 `ccxt==4.5.95`, on account `okx-swap-linear-demo-4fced6eaa621b4f7` in net
 position mode. The selected instrument was `DOGE/USDT:USDT`, multiplier 1000.
-Two passes were recorded: `--execute` and `--market-order` (which implies
-execute). Every check passed; no venue message or failure was reported.
+Three passes were recorded: `--execute`, `--market-order` (which implies
+execute), and `--streams`. Every check passed; no venue message or failure was
+reported.
 
 | Check | Result |
 | --- | --- |
@@ -205,16 +204,31 @@ A fired trigger fill was not exercised, because it needs market movement. The
 `linkedAlgoOrd` join is covered by deterministic tests and stays a separate
 venue step when a trigger fires during a run.
 
-A `--streams` pass has not been recorded yet. Its output is the evidence still
-needed to add `STREAMS` to the certified set.
+The `--streams` pass ran on the same account and instrument with a mid price of
+`0.05594095`. It started the `ccxt.pro` client, placed a resting limit order and
+a market order, then a reduce only market order to close.
+
+| Check | Result |
+| --- | --- |
+| stream.connected | pass, supervisor running |
+| stream.order_open | pass, `OPEN` |
+| stream.order_cancel | pass, `OPEN,CANCELLED` |
+| stream.order_filled | pass, `OPEN,PARTIALLY_FILLED,PARTIALLY_FILLED,FILLED` |
+| stream.fill | pass, `platform_fill_id=2504690963` |
+| stream.position | pass, one position update |
+| stream.close_filled | pass, `OPEN,FILLED` |
+| stream.close_fill | pass, `platform_fill_id=2504690991` |
+| stream.balance | pass, 24 balance updates |
+| stream.still_connected | pass, supervisor running |
+| final balances and positions | available, 4 currencies, 0 open legs |
+
+The operator confirmed no resting orders or positions remained after the run.
+Every status came through the private stream, so the open, partially filled,
+filled, and cancelled transitions were observed live rather than polled.
 
 ## Remaining promotion steps
 
 To move this profile past `sandbox_validated`:
 
-1. Run `python packages/adapter-ccxt/conformance/okx_swap_linear_demo.py
-   --streams` against the demo account and record the result here.
-2. Certify `STREAMS` in the shipped allowlist when that run passes, and update
-   the capability matrix and tests.
-3. Sign off on the recorded demo run and the documented limitations.
-4. Promote to `certified` and keep the record with the release.
+1. Sign off on the recorded demo run and the documented limitations.
+2. Promote to `certified` and keep the record with the release.
