@@ -79,7 +79,7 @@ The shipped allowlist contains two entries:
 | Profile | Status | Usable |
 | --- | --- | --- |
 | Kraken spot, live | `candidate` | No |
-| OKX linear swaps, demo, net account mode | `mock_tested` | Yes |
+| OKX linear swaps, demo, net account mode | `sandbox_validated` | Yes |
 
 Because a `candidate` profile is denied, this raises:
 
@@ -311,17 +311,37 @@ the runtime answer cannot drift apart.
 | Position identity | One entry per venue leg, net mode only |
 | Reconciliation | Balances, open orders, fills, and trigger joins |
 | Market data | Ticker with mark, and candles |
-| Position protection | Explicitly unsupported |
+| Position protection | Implemented, not yet certified: owned `conditional` and `oco` algo orders |
 | Native trailing | Explicitly unsupported |
-| Synthetic trailing | Unavailable: it needs position protection |
+| Synthetic trailing | Implemented through the owned protection; certified with it |
 | Private streams | Certified; reported only while the supervisor runs |
 
-Position protection and native position scoped trailing are unsupported for
-every reviewed profile today. No profile has proven set, get, and clear
-behavior on a position leg. Calls to the protection and trailing methods raise
-`NotImplementedError` instead of reporting a false absence. On spot,
-`fetch_positions()` returns an empty list without a venue call, because spot
-holdings carry no entry price or position lifetime and reconcile as balances.
+OKX linear swaps in a net account implement position protection with owned
+algorithm orders: `conditional` for one side and `oco` for both, sized with
+`closeFraction="1"` so a trigger closes the whole net position. Set, get, and
+clear are available, an unmentioned side keeps its price and trigger type, and
+only market execution on trigger is accepted. The trigger basis may be `last` or
+`mark`. The shipped profile does not certify `PROTECTION` yet, so the capability
+matrix stays denied until a recorded demo run is appended to the certification
+record.
+
+Synthetic trailing runs on top of that protection with no OKX specific adapter
+code. Core auto routing sends a trailing request to synthetic mode because the
+profile has no native position scoped trail, writes the stop through the owned
+protection, and keeps a static take profit through the merge. A ratchet rewrites
+the stop and re-places the pair as an `oco`, so the take profit is preserved.
+Because `closeFraction="1"` closes the whole net leg, a partial reduction leaves
+the stop valid without resizing. Native `move_order_stop` stays unsupported
+because its lifecycle is not proven, so the matrix reports `TRAILING` only after
+the profile certifies both protection and trailing.
+
+Every other reviewed profile has no proven set, get, and clear behavior: calls
+to the protection methods raise `NotImplementedError` instead of reporting a
+false absence. Native position scoped trailing is unsupported for every reviewed
+profile, and synthetic trailing is reported only after protection is certified.
+On spot, `fetch_positions()` returns an empty list without a venue call, because
+spot holdings carry no entry price or position lifetime and reconcile as
+balances.
 
 ## Read only probe
 
@@ -505,7 +525,9 @@ from `ccxt.pro` instead of `ccxt.async_support`. A profile without that evidence
 stays on the REST client and reports stream methods as unavailable. OKX linear
 swaps in the demo environment certify `STREAMS` after the recorded demo run, so
 that profile builds `ccxt.pro`; other shipped profiles stay on the REST client.
-The OKX demo conformance harness validates the supervisor with `--streams`.
+The OKX demo conformance harness validates the supervisor with `--streams`, the
+position protection contract with `--protection`, and synthetic trailing with
+`--trailing`.
 
 The supervisor runs one task per channel the pinned class exposes:
 
@@ -592,9 +614,12 @@ truncated message cross the boundary.
 - No shipped profile is enabled for live funds. Kraken spot is a `candidate`.
   OKX linear swaps are usable only in the demo environment and only in net
   account mode, and are sandbox validated by a recorded demo run.
-- Position protection is unsupported for every reviewed profile.
+- Position protection is implemented for OKX linear swaps in a net account but
+  not yet certified, so the matrix stays denied until a recorded demo run is
+  appended. Every other reviewed profile is unsupported.
 - Native position scoped trailing is unsupported. Synthetic trailing is
-  unavailable because it needs position protection.
+  implemented over the OKX owned protection and reported only after the profile
+  certifies both protection and trailing.
 - Private streams run only for a profile that certifies `STREAMS`. OKX linear
   swaps in the demo environment certify it; other shipped profiles do not.
   Streams never downgrade silently to polling.
@@ -633,6 +658,7 @@ pytest packages/adapter-ccxt/tests
 
 The suite covers profile selection, capability reporting, order translation,
 recovery, reconciliation, market data, rate limits, the read only probe, private
-stream translation and supervision, and the explicit unsupported contract for
-protection and trailing. It uses deterministic fakes for the vendor client; no
-live account is used.
+stream translation and supervision, the owned position protection contract,
+synthetic trailing over that protection, and the explicit unsupported native
+trailing contract. It uses deterministic fakes for
+the vendor client; no live account is used.

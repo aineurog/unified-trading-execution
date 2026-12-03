@@ -17,13 +17,19 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from importlib import import_module
 from types import ModuleType
 from typing import Any
 
 from uuid_extensions import uuid7
 
-from unified_trading_execution.adapter import Adapter, MarketDataCapability, RateLimits
+from unified_trading_execution.adapter import (
+    Adapter,
+    MarketDataCapability,
+    PositionProtectionCapability,
+    RateLimits,
+)
 from unified_trading_execution.ccxt.capabilities import (
     CcxtCapabilityMatrix,
     build_capability_matrix,
@@ -60,6 +66,13 @@ from unified_trading_execution.ccxt.profiles import (
     CcxtProfileRegistry,
     ProfileCapability,
     ProfileCertification,
+)
+from unified_trading_execution.ccxt.protection import (
+    OkxProtectionOrder,
+    ParsedOkxProtection,
+    build_okx_protection_order,
+    is_okx_protection_entry,
+    parse_okx_protection_entry,
 )
 from unified_trading_execution.ccxt.rate_limits import CcxtRateLimitTracker
 from unified_trading_execution.ccxt.reconciliation import (
@@ -118,6 +131,7 @@ from unified_trading_execution.types.order import (
     OrderResolutionKind,
     OrderResult,
     PlatformOrderSnapshot,
+    TpSlAttachment,
     UnifiedOrder,
 )
 from unified_trading_execution.types.position import Balance, Position
@@ -153,6 +167,12 @@ _OKX_ALGO_ORDER_TYPES = frozenset(
 # explicitly so dynamic pagination never asks for more than the venue allows.
 _OKX_MAX_ENTRIES_PER_REQUEST = 100
 
+# A replaced protective order must be gone from the venue before its
+# replacement is placed, or the position briefly carries two triggers. Cancel
+# confirmation polls the owned set a few times before giving up.
+_PROTECTION_CANCEL_ATTEMPTS = 5
+_PROTECTION_CANCEL_INTERVAL_SECONDS = 0.2
+
 OHLCV_PAGE_SIZE = 500
 MAX_OHLCV_PAGES = 20
 
@@ -169,6 +189,54 @@ class _OrderHint:
 
     symbol: str
     trigger: bool
+
+
+def _require_market_trigger(
+    attachment: TpSlAttachment | None,
+    field: str,
+) -> None:
+    """Reject a limit execution price on a protection attachment.
+
+    OKX accepts ``closeFraction`` only for stop market orders, so a limit
+    trigger cannot be expressed and is refused before any venue call.
+    """
+    if attachment is not None and attachment.limit_price is not None:
+        raise ValueError(
+            "OKX position protection supports only market execution on trigger; "
+            f"{field} must not set limit_price"
+        )
+
+
+def _signed_okx_position_quantity(entry: Mapping[str, object]) -> Decimal:
+    """Return the position quantity with the sign of its side."""
+    raw = entry.get("contracts")
+    try:
+        contracts = as_decimal(raw, field="contracts")
+    except ValueError as exc:
+        raise PlatformError(f"OKX position has an invalid contracts quantity: {raw!r}") from exc
+    if contracts < 0:
+        raise PlatformError("OKX position has a negative contracts quantity")
+    side = entry.get("side")
+    if side is None or side == "":
+        return contracts
+    if side == "long":
+        return contracts
+    if side == "short":
+        return -contracts
+    raise PlatformError(f"OKX position has an unknown side {side!r}")
+
+
+def _okx_margin_mode(entry: Mapping[str, object]) -> str | None:
+    """Return the position's margin mode so the algo order matches it."""
+    mode = entry.get("marginMode")
+    if isinstance(mode, str) and mode.strip().lower() in ("cross", "isolated"):
+        return mode.strip().lower()
+    info = entry.get("info")
+    if isinstance(info, Mapping):
+        raw = info.get("mgnMode")
+        if isinstance(raw, str) and raw.strip().lower() in ("cross", "isolated"):
+            return raw.strip().lower()
+    return None
 
 
 class CcxtAdapter(Adapter):
@@ -700,6 +768,177 @@ class CcxtAdapter(Adapter):
                 positions.append(position)
         return positions
 
+    # ------------------------------------------------------------------
+    # Position protection (OKX linear swaps, net mode)
+    # ------------------------------------------------------------------
+
+    def position_protection_capability(
+        self, instrument: Instrument
+    ) -> PositionProtectionCapability:
+        """Declare static TP/SL for OKX linear swaps in a net account.
+
+        OKX expresses position protection as owned algo orders rather than a
+        position endpoint, so it is offered only where ``closeFraction`` is
+        accepted: linear swaps, net account mode, and market execution on
+        trigger. Every other reviewed profile keeps the base capability.
+        """
+        if not self._supports_okx_protection(instrument):
+            return super().position_protection_capability(instrument)
+        return PositionProtectionCapability(
+            supported=True,
+            can_set_stop=True,
+            can_set_take_profit=True,
+            can_clear_stop=True,
+            can_clear_take_profit=True,
+            preserves_unmentioned_side=True,
+            trigger_bases=frozenset({TrailingBasis.LAST, TrailingBasis.MARK}),
+            min_reprice_interval_seconds=0.0,
+            reprice_gap=False,
+        )
+
+    async def modify_position_tpsl(
+        self,
+        instrument: Instrument,
+        position_id: str,
+        *,
+        take_profit: TpSlAttachment | None = None,
+        stop_loss: TpSlAttachment | None = None,
+        trigger_basis: TrailingBasis | None = None,
+    ) -> None:
+        """Set or reprice protection on one OKX net position.
+
+        The two sides live in owned ``conditional`` or ``oco`` algo orders.
+        A side the caller does not mention keeps its price and trigger type,
+        so a stop reprices without dropping a standing take profit. Every owned
+        order is cancelled and confirmed gone before the replacement is placed.
+        Only market execution on trigger is supported; a limit price is
+        rejected before any venue call.
+        """
+        if take_profit is None and stop_loss is None:
+            raise ValueError("at least one of take_profit or stop_loss is required")
+        _require_market_trigger(take_profit, "take_profit")
+        _require_market_trigger(stop_loss, "stop_loss")
+        if not self._is_okx_protection_profile(instrument):
+            raise NotImplementedError(
+                f"{self.platform_name} does not support modifying TP/SL on open positions"
+            )
+        client = self._require_client()
+        symbol = self._order_symbol(client, instrument)
+        entry = await self._okx_position_entry(client, symbol=symbol, position_id=position_id)
+        if entry is None or _signed_okx_position_quantity(entry) == 0:
+            await self._okx_clear_owned(client, symbol=symbol, position_id=position_id)
+            raise OrderNotFoundError(position_id)
+        quantity = _signed_okx_position_quantity(entry)
+
+        owned = await self._okx_protection_entries(client, symbol=symbol, position_id=position_id)
+        current = self._okx_read_protection(owned)
+        take_profit_price = self._okx_merged_protection_price(
+            client, symbol, take_profit, current.take_profit
+        )
+        stop_loss_price = self._okx_merged_protection_price(
+            client, symbol, stop_loss, current.stop_loss
+        )
+        take_profit_basis = trigger_basis if take_profit is not None else current.take_profit_basis
+        stop_loss_basis = trigger_basis if stop_loss is not None else current.stop_loss_basis
+
+        await self._okx_cancel_entries(client, owned)
+        await self._await_okx_protection_cancelled(client, symbol=symbol, position_id=position_id)
+        request = build_okx_protection_order(
+            position_id=position_id,
+            symbol=symbol,
+            quantity=quantity,
+            amount=self._format_amount(client, symbol, abs(quantity)),
+            take_profit_price=take_profit_price,
+            stop_loss_price=stop_loss_price,
+            take_profit_basis=take_profit_basis,
+            stop_loss_basis=stop_loss_basis,
+            margin_mode=_okx_margin_mode(entry),
+        )
+        await self._okx_place_protection(client, request)
+
+    async def get_position_tpsl(
+        self,
+        instrument: Instrument,
+        position_id: str,
+    ) -> tuple[TpSlAttachment | None, TpSlAttachment | None] | None:
+        """Read protection from the owned OKX algo orders for one position.
+
+        Returns ``None`` when the leg is absent or flat. Two owned orders that
+        claim the same side are reported as a venue inconsistency rather than
+        silently choosing one.
+        """
+        if not self._is_okx_protection_profile(instrument):
+            raise NotImplementedError(
+                f"{self.platform_name} does not support reading TP/SL on open positions"
+            )
+        client = self._require_client()
+        symbol = self._order_symbol(client, instrument)
+        entry = await self._okx_position_entry(client, symbol=symbol, position_id=position_id)
+        if entry is None or _signed_okx_position_quantity(entry) == 0:
+            return None
+        owned = await self._okx_protection_entries(client, symbol=symbol, position_id=position_id)
+        parsed = self._okx_read_protection(owned)
+        return (parsed.take_profit, parsed.stop_loss)
+
+    async def clear_position_tpsl(
+        self,
+        instrument: Instrument,
+        position_id: str,
+        *,
+        take_profit: bool = False,
+        stop_loss: bool = False,
+    ) -> None:
+        """Clear the named protection sides on one OKX net position.
+
+        Only the named sides are removed. When an owned ``oco`` carries a
+        named side plus one the caller keeps and the position is still open,
+        the kept side is re-placed as a ``conditional`` order. A flat position
+        cancels every owned order and re-places nothing; no owned orders is a
+        no-op.
+        """
+        if not take_profit and not stop_loss:
+            raise ValueError("at least one of take_profit or stop_loss must be true")
+        if not self._is_okx_protection_profile(instrument):
+            raise NotImplementedError(
+                f"{self.platform_name} does not support clearing TP/SL on open positions"
+            )
+        client = self._require_client()
+        symbol = self._order_symbol(client, instrument)
+        owned = await self._okx_protection_entries(client, symbol=symbol, position_id=position_id)
+        if not owned:
+            return
+        current = self._okx_read_protection(owned)
+        clear_take_profit = take_profit and current.take_profit is not None
+        clear_stop_loss = stop_loss and current.stop_loss is not None
+        if not clear_take_profit and not clear_stop_loss:
+            return
+        remaining_take_profit = None if clear_take_profit else current.take_profit
+        remaining_stop_loss = None if clear_stop_loss else current.stop_loss
+        remaining_take_profit_basis = None if clear_take_profit else current.take_profit_basis
+        remaining_stop_loss_basis = None if clear_stop_loss else current.stop_loss_basis
+
+        entry = await self._okx_position_entry(client, symbol=symbol, position_id=position_id)
+        flat = entry is None or _signed_okx_position_quantity(entry) == 0
+
+        await self._okx_cancel_entries(client, owned)
+        await self._await_okx_protection_cancelled(client, symbol=symbol, position_id=position_id)
+        if flat or (remaining_take_profit is None and remaining_stop_loss is None):
+            return
+        assert entry is not None
+        quantity = _signed_okx_position_quantity(entry)
+        request = build_okx_protection_order(
+            position_id=position_id,
+            symbol=symbol,
+            quantity=quantity,
+            amount=self._format_amount(client, symbol, abs(quantity)),
+            take_profit_price=self._okx_protection_price(client, symbol, remaining_take_profit),
+            stop_loss_price=self._okx_protection_price(client, symbol, remaining_stop_loss),
+            take_profit_basis=remaining_take_profit_basis,
+            stop_loss_basis=remaining_stop_loss_basis,
+            margin_mode=_okx_margin_mode(entry),
+        )
+        await self._okx_place_protection(client, request)
+
     async def fetch_balances(self) -> dict[str, Balance]:
         """Fetch every currency balance, keyed by currency."""
         client = self._require_client()
@@ -895,9 +1134,10 @@ class CcxtAdapter(Adapter):
         """Return the reviewed capability matrix for one instrument.
 
         A feature is enabled only when the resolved profile certifies it and
-        this adapter exposes it for *instrument*. Position protection and
-        native trailing stay unsupported for every reviewed profile today:
-        none has proven set, get, and clear behavior on a position leg.
+        this adapter exposes it for *instrument*. OKX linear swaps in net mode
+        implement position protection as owned protective algo orders; it
+        stays disabled here until the shipped profile records that evidence.
+        Native trailing is unsupported for every reviewed profile today.
         """
         return build_capability_matrix(
             self._profile,
@@ -1804,6 +2044,272 @@ class CcxtAdapter(Adapter):
                 raise PlatformError(f"CCXT {label} page has no id to continue from")
             after = last_id
         raise PlatformError(f"CCXT {label} exceeded {MAX_PAGES} pages; refusing a partial result")
+
+    def _is_okx_protection_profile(self, instrument: Instrument) -> bool:
+        """Whether the configured profile can carry owned protective orders."""
+        profile = self._config.profile_key
+        return (
+            self._exchange_id == "okx"
+            and profile.market_type is CcxtMarketType.SWAP
+            and profile.subtype == "linear"
+            and self._config.account_mode == "net"
+            and instrument.asset_class is AssetClass.FUTURES
+        )
+
+    def _supports_okx_protection(self, instrument: Instrument) -> bool:
+        return (
+            self._is_okx_protection_profile(instrument)
+            and self._client is not None
+            and self._connected
+        )
+
+    async def _okx_position_entry(
+        self,
+        client: Any,
+        *,
+        symbol: str,
+        position_id: str,
+    ) -> Mapping[str, object] | None:
+        """Return the raw OKX position entry for *position_id*, or ``None``."""
+        response = await self._call(
+            "fetch_positions",
+            lambda: client.fetch_positions(None, {"instType": self._okx_inst_type()}),
+        )
+        if not isinstance(response, (list, tuple)):
+            raise PlatformError("CCXT fetch_positions did not return a list")
+        matches = [
+            entry
+            for entry in response
+            if isinstance(entry, Mapping)
+            and entry.get("symbol") == symbol
+            and entry.get("id") == position_id
+        ]
+        if not matches:
+            return None
+        if len(matches) > 1:
+            raise PlatformError(
+                f"OKX returned multiple positions for id {position_id!r} on {symbol}"
+            )
+        return matches[0]
+
+    async def _okx_paged_algo_entries(
+        self,
+        client: Any,
+        *,
+        symbol: str,
+        ord_type: str,
+    ) -> list[Mapping[str, object]]:
+        """Read every pending OKX algo order of one type for *symbol*.
+
+        Uses the same ``after`` cursor and no progress rule as the open order
+        listing, so a partial page is never returned as a complete set.
+        """
+        label = f"OKX {ord_type} algo orders"
+        entries: list[Mapping[str, object]] = []
+        seen: set[object] = set()
+        after: str | None = None
+        for _ in range(MAX_PAGES):
+            params: dict[str, object] = {
+                "instType": self._okx_inst_type(),
+                "trigger": True,
+                "ordType": ord_type,
+            }
+            if after is not None:
+                params["after"] = after
+
+            async def fetch_page(
+                page_params: dict[str, object] = params,
+            ) -> Any:
+                return await client.fetch_open_orders(symbol, None, PAGE_SIZE, page_params)
+
+            page = await self._call("fetch_open_orders", fetch_page)
+            if not isinstance(page, (list, tuple)):
+                raise PlatformError(f"CCXT {label} did not return a list")
+            if not page:
+                return entries
+            added = 0
+            last_id: object = None
+            for entry in page:
+                if not isinstance(entry, Mapping):
+                    raise PlatformError(f"CCXT {label} returned a non mapping entry")
+                identity = entry.get("id")
+                key = identity if isinstance(identity, str) and identity else repr(entry)
+                last_id = identity
+                if key not in seen:
+                    seen.add(key)
+                    entries.append(entry)
+                    added += 1
+            if len(page) < PAGE_SIZE:
+                return entries
+            if added == 0:
+                raise PlatformError(
+                    f"CCXT {label} pagination made no progress; refusing a partial result"
+                )
+            if not isinstance(last_id, str) or not last_id.strip():
+                raise PlatformError(f"CCXT {label} page has no id to continue from")
+            after = last_id
+        raise PlatformError(f"CCXT {label} exceeded {MAX_PAGES} pages; refusing a partial result")
+
+    async def _okx_protection_entries(
+        self,
+        client: Any,
+        *,
+        symbol: str,
+        position_id: str,
+    ) -> list[Mapping[str, object]]:
+        """Return the adapter's pending protective orders for one position."""
+        entries: list[Mapping[str, object]] = []
+        for ord_type in ("conditional", "oco"):
+            entries.extend(
+                await self._okx_paged_algo_entries(client, symbol=symbol, ord_type=ord_type)
+            )
+        return [
+            entry for entry in entries if is_okx_protection_entry(entry, position_id=position_id)
+        ]
+
+    def _okx_read_protection(self, entries: list[Mapping[str, object]]) -> ParsedOkxProtection:
+        """Merge owned protective orders into one parsed view.
+
+        Each side may be claimed by at most one order; duplicates mean the
+        owned set does not describe one position and are reported.
+        """
+        take_profit: TpSlAttachment | None = None
+        stop_loss: TpSlAttachment | None = None
+        take_profit_basis: TrailingBasis | None = None
+        stop_loss_basis: TrailingBasis | None = None
+        for entry in entries:
+            parsed = parse_okx_protection_entry(entry)
+            if parsed.take_profit is not None:
+                if take_profit is not None:
+                    raise PlatformError(
+                        "OKX reports more than one owned take profit for one position"
+                    )
+                take_profit = parsed.take_profit
+                take_profit_basis = parsed.take_profit_basis
+            if parsed.stop_loss is not None:
+                if stop_loss is not None:
+                    raise PlatformError(
+                        "OKX reports more than one owned stop loss for one position"
+                    )
+                stop_loss = parsed.stop_loss
+                stop_loss_basis = parsed.stop_loss_basis
+        return ParsedOkxProtection(
+            take_profit=take_profit,
+            stop_loss=stop_loss,
+            take_profit_basis=take_profit_basis,
+            stop_loss_basis=stop_loss_basis,
+        )
+
+    async def _okx_cancel_entries(
+        self,
+        client: Any,
+        entries: list[Mapping[str, object]],
+    ) -> None:
+        """Cancel owned protective orders by their algo client order id."""
+        for entry in entries:
+            venue_id = entry_client_order_id(entry, exchange_id="okx")
+            if not isinstance(venue_id, str) or not venue_id:
+                raise PlatformError("OKX protective order has no algo client order id")
+            symbol = entry.get("symbol")
+            if not isinstance(symbol, str) or not symbol.strip():
+                raise PlatformError("OKX protective order has no symbol")
+
+            async def cancel_one(
+                client_order_id: str = venue_id,
+                market_symbol: str = symbol,
+            ) -> Any:
+                return await client.cancel_order(
+                    client_order_id,
+                    market_symbol,
+                    {"trigger": True, "clientOrderId": client_order_id},
+                )
+
+            try:
+                await self._call("cancel_order", cancel_one)
+            except OrderNotFoundError:
+                continue
+
+    async def _await_okx_protection_cancelled(
+        self,
+        client: Any,
+        *,
+        symbol: str,
+        position_id: str,
+    ) -> None:
+        """Confirm no owned protective order remains before a replacement."""
+        for attempt in range(_PROTECTION_CANCEL_ATTEMPTS):
+            remaining = await self._okx_protection_entries(
+                client, symbol=symbol, position_id=position_id
+            )
+            if not remaining:
+                return
+            if attempt + 1 < _PROTECTION_CANCEL_ATTEMPTS:
+                await asyncio.sleep(_PROTECTION_CANCEL_INTERVAL_SECONDS)
+        raise PlatformError("OKX protective orders did not cancel; refusing to place a replacement")
+
+    async def _okx_clear_owned(
+        self,
+        client: Any,
+        *,
+        symbol: str,
+        position_id: str,
+    ) -> None:
+        owned = await self._okx_protection_entries(client, symbol=symbol, position_id=position_id)
+        if not owned:
+            return
+        await self._okx_cancel_entries(client, owned)
+        await self._await_okx_protection_cancelled(client, symbol=symbol, position_id=position_id)
+
+    async def _okx_place_protection(
+        self,
+        client: Any,
+        request: OkxProtectionOrder,
+    ) -> None:
+        """Submit one protective algo order and reject a venue refusal."""
+        response = await self._call(
+            "place_order",
+            lambda: client.create_order(
+                request.symbol,
+                request.order_type,
+                request.side,
+                request.amount,
+                None,
+                request.params,
+            ),
+        )
+        if not isinstance(response, Mapping):
+            raise PlatformError("CCXT create_order response is not an order mapping")
+        info = response.get("info")
+        if isinstance(info, Mapping):
+            s_code = info.get("sCode")
+            if isinstance(s_code, str) and s_code and s_code != "0":
+                detail = info.get("sMsg")
+                raise InvalidOrderError(f"OKX rejected the protective order ({s_code}): {detail}")
+        order_id = response.get("id")
+        if not isinstance(order_id, str) or not order_id.strip():
+            raise PlatformError("CCXT protective order response is missing an id")
+
+    def _okx_merged_protection_price(
+        self,
+        client: Any,
+        symbol: str,
+        requested: TpSlAttachment | None,
+        current: TpSlAttachment | None,
+    ) -> str | None:
+        """Format a requested side, or keep the current side's price."""
+        if requested is not None:
+            return self._format_price(client, symbol, requested.trigger_price)
+        return self._okx_protection_price(client, symbol, current)
+
+    def _okx_protection_price(
+        self,
+        client: Any,
+        symbol: str,
+        attachment: TpSlAttachment | None,
+    ) -> str | None:
+        if attachment is None:
+            return None
+        return self._format_price(client, symbol, attachment.trigger_price)
 
     async def _okx_closed_entries(
         self,

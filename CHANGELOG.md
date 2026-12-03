@@ -42,6 +42,22 @@ versioning once it reaches a stable API.
 - OKX linear swaps in the demo environment now certify `STREAMS`. A recorded demo
   run proved order, cancel, fill, position, and balance delivery over `ccxt.pro`,
   and the capability matrix reports streams only while the supervisor runs.
+- Position protection for OKX linear swaps in a net account, implemented as
+  owned `conditional` and `oco` algo orders with `closeFraction="1"` and
+  deterministic client ids derived from the position and its sides. Set, get,
+  and clear are available; an unmentioned side keeps its price and trigger type;
+  a flat position cancels owned protection without a replacement; and limit
+  triggers are rejected before any venue call. It is not certified yet, so the
+  capability matrix stays denied until a recorded `--protection` demo run is
+  appended.
+- Synthetic trailing over OKX owned protection, with no OKX specific trailing
+  code. Core auto routing sends a trailing request to synthetic mode because no
+  native position scoped trail is proven, writes the stop through the owned
+  protection, and preserves a static take profit through the merge. A ratchet
+  rewrites the stop and re-places the pair as an `oco`; `closeFraction="1"`
+  closes the whole net leg, so a partial reduction leaves the stop valid. Native
+  `move_order_stop` stays unsupported. The matrix reports `TRAILING` once the
+  profile certifies both protection and trailing.
 - CCXT error mapping into the core hierarchy, rate limit provenance tiers, and
   a test harness at `packages/adapter-ccxt`.
 - A catalog inventory in `packages/adapter-ccxt/certifications/README.md` that
@@ -54,8 +70,12 @@ versioning once it reaches a stable API.
   `packages/adapter-ccxt/conformance/okx_swap_linear_demo.py`. It is read only
   by default and, with `--execute`, places, reads back, recovers, and cancels an
   OKX demo regular limit order and trigger order. With `--streams` it also
-  validates the private stream supervisor for the shipped profile. Credentials
-  are read from the environment and never printed.
+  validates the private stream supervisor for the shipped profile. With
+  `--protection` it opens one position and exercises position TP/SL set, get,
+  preservation, and clear, then clears protection and closes the position. With
+  `--trailing` it opens one position and exercises synthetic trailing from
+  attach through a ratchet and a clear on cancel. Credentials are read from the
+  environment and never printed.
 
 ### Changed
 
@@ -84,10 +104,13 @@ versioning once it reaches a stable API.
   only, at `sandbox_validated`. The promotion rests on the recorded run in
   `packages/adapter-ccxt/certifications/okx-swap-linear.md`. Promotion to
   `certified` still needs sign off.
-- Position protection and native position scoped trailing are explicitly
-  unsupported. Calls raise `NotImplementedError` instead of reporting a false
-  absence. Synthetic trailing is unavailable because it needs position
-  protection.
+- Position protection is implemented for OKX linear swaps in a net account but
+  not certified, so the capability matrix stays denied until a recorded
+  `--protection` demo run is appended. Every other reviewed profile raises
+  `NotImplementedError` instead of reporting a false absence. Native position
+  scoped trailing is unsupported; synthetic trailing is implemented over the
+  owned protection and reported only after the profile certifies both protection
+  and trailing.
 - Private streams are implemented, and the OKX demo profile certifies `STREAMS`
   after the recorded demo run. Other shipped profiles keep streams unavailable,
   and streams never downgrade silently to polling.

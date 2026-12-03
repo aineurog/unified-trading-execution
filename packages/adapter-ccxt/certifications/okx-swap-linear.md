@@ -35,6 +35,10 @@ fakes:
 | Private stream translation, dedup, and supervision | `tests/unit/test_stream_events.py`, `tests/unit/test_stream_lifecycle.py` |
 | Demo environment selection and market defaults | `tests/unit/test_lifecycle.py` |
 | Ticker mark price | `tests/unit/test_market_data.py` |
+| Position protection id, order shape, and entry parsing | `tests/unit/test_protection.py` |
+| Adapter protection set, get, clear, and failure handling | `tests/unit/test_okx_protection.py` |
+| Protection contract cases | `tests/contract/test_position_protection.py` |
+| Synthetic trailing routing, attach, ratchet, cancel, restart, and matrix gate | `tests/unit/test_okx_trailing.py` |
 | Shipped allowlist entry | `tests/unit/test_profiles.py` |
 
 ## Capabilities
@@ -50,9 +54,11 @@ Certified:
 
 Not certified:
 
-- `PROTECTION`: attached take profit and stop loss are separate algo orders and
-  are not modeled.
-- `TRAILING`: no position scoped trailing evidence.
+- `PROTECTION`: implemented as owned algorithm orders and mock tested; pending
+  a recorded `--protection` demo run. See Position protection below.
+- `TRAILING`: no native position scoped trailing evidence. Synthetic trailing is
+  implemented over the owned protection and mock tested; pending recorded
+  `--protection` and `--trailing` demo runs. See Trailing below.
 
 ## Environment
 
@@ -168,6 +174,52 @@ partial balance snapshot are not reported as zero.
 Trigger order updates are not streamed. A trigger that fires mid run is
 reconciled by the REST path and by the recovery repair, not by the order watch.
 
+## Position protection
+
+OKX has no position TP/SL endpoint at the pinned release. Protection is
+expressed as owned algorithm orders on the venue: `conditional` for one side and
+`oco` for both, with `closeFraction="1"` so a trigger closes the whole net
+position. The venue accepts `closeFraction` only for reduce only futures or swap
+orders in net mode, and only for market execution on trigger, so the adapter
+rejects a limit trigger before any venue call.
+
+Every identifier is derived from the position and its sides, so a read or clear
+after a restart finds the adapter's own orders without local state. The id is
+`ute`, the first 16 hex characters of the position id hash, a side mask, and a
+short content hash, all alphanumeric and under the 32 character `algoClOrdId`
+cap. A protective order never enters the order mirror.
+
+Set reads the live position, merges the requested side with any owned side the
+caller did not mention, cancels every owned order, confirms the owned set is
+empty, and places one `oco` or `conditional`. A missing or flat position cancels
+owned protection and raises `OrderNotFoundError` instead of placing. Clear
+removes only the named sides; when a kept side shares an `oco` and the position
+is open it is re-placed as a `conditional`, and a flat position cancels owned
+orders and places nothing. Get returns `None` for a flat or absent leg and raises
+when two owned orders claim the same side.
+
+The trigger basis may be `last` or `mark`; any other basis is omitted so the
+venue default applies. The implementation is mock tested, and the capability
+matrix stays denied until the recorded run below.
+
+## Trailing
+
+No native position scoped trail is proven: OKX `move_order_stop` is not
+translated, so `native_trailing` stays unsupported. Core auto routing therefore
+sends a trailing request on this profile to synthetic mode with reason
+`native_unsupported`.
+
+Synthetic trailing adds no OKX specific adapter code. It writes the stop through
+`modify_position_tpsl`, which merges the requested side with the owned side and
+re-places one `oco`, so a static take profit is preserved across a ratchet. A
+reprice passes only the stop, the merge keeps the take profit, and the pair is
+re-placed as an `oco`. `closeFraction="1"` closes the whole net leg, so a partial
+reduction leaves the stop valid and core does not resize. The trigger basis
+resolves to `last`, which is in the protection basis set.
+
+The matrix reports `TRAILING` only after the profile certifies both `PROTECTION`
+and `TRAILING`, so it stays denied until the recorded runs below are appended.
+
 ## Recorded demo run
 
 Run on 2026-12-03 by the operator against the OKX demo venue, with the pinned
@@ -232,3 +284,18 @@ To move this profile past `sandbox_validated`:
 
 1. Sign off on the recorded demo run and the documented limitations.
 2. Promote to `certified` and keep the record with the release.
+
+To certify position protection:
+
+1. Run `okx_swap_linear_demo.py --protection` on the demo account, starting flat.
+2. Append the passing run with every `PASS` line and any venue message.
+3. Add `ProfileCapability.PROTECTION` to the shipped OKX entry and update the
+   profile and catalog assertions, then flip the documentation table.
+
+To certify synthetic trailing:
+
+1. Run `okx_swap_linear_demo.py --trailing` on the demo account, starting flat.
+2. Append the passing run with every `PASS` line and any venue message.
+3. Add `ProfileCapability.TRAILING` to the shipped OKX entry after protection is
+   certified, update the profile and catalog assertions, and flip the
+   documentation table.

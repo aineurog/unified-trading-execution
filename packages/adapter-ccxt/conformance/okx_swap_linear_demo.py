@@ -10,7 +10,11 @@ It reads credentials from the environment and never prints them:
 The account must be in net position mode, which is the only mode the profile
 permits. Read only by default. Pass ``--execute`` to place and cancel orders;
 add ``--market-order`` to place a small market order so a fill can be joined.
-Pass ``--streams`` to validate private streams for the shipped profile.
+Pass ``--streams`` to validate private streams for the shipped profile. Pass
+``--protection`` to open one position and exercise the position TP/SL set, get,
+and clear contract; it starts flat and closes the position on the way out. Pass
+``--trailing`` to open one position and exercise core synthetic trailing over
+the owned protection, from attach through a ratchet and a clear on cancel.
 
 Every step prints one ``PASS``, ``FAIL``, or ``SKIP`` line. The exit code is
 non zero when any check fails. Resting orders are cancelled on exit.
@@ -39,15 +43,31 @@ from unified_trading_execution.events import (
     OrderStatusEvent,
     PositionUpdateEvent,
 )
+from unified_trading_execution.state.halt import HaltStateMachine
+from unified_trading_execution.state.store import SQLiteStateStore
+from unified_trading_execution.trailing.manager import TrailingManager
+from unified_trading_execution.trailing.types import (
+    ProtectionLevel,
+    ProtectionLevelType,
+    TrailingBasis,
+    TrailingMode,
+    TrailingOffsetType,
+    TrailingPhase,
+    TrailingRequest,
+    TrailingSpec,
+)
 from unified_trading_execution.types.enums import OrderSide, OrderStatus, OrderType, TimeInForce
 from unified_trading_execution.types.instrument import Instrument
+from unified_trading_execution.types.market_data import Ticker
 from unified_trading_execution.types.order import (
     OrderRecoveryContext,
     OrderResolutionKind,
     OrderResult,
     OrderSubmissionIntent,
+    TpSlAttachment,
     UnifiedOrder,
 )
+from unified_trading_execution.types.position import Position
 
 _CREDENTIALS = ("OKX_DEMO_API_KEY", "OKX_DEMO_API_SECRET", "OKX_DEMO_PASSPHRASE")
 _PREFERRED_SYMBOLS = (
@@ -592,6 +612,473 @@ async def _stream_pass(
     report.check("stream.still_connected", adapter.streams_connected, "supervisor running")
 
 
+def _attachment_price(attachment: TpSlAttachment | None) -> Decimal | None:
+    return None if attachment is None else attachment.trigger_price
+
+
+def _tpsl_detail(read: tuple[TpSlAttachment | None, TpSlAttachment | None] | None) -> str:
+    if read is None:
+        return "None"
+    take_profit, stop_loss = read
+    return f"take_profit={_attachment_price(take_profit)} stop_loss={_attachment_price(stop_loss)}"
+
+
+def _sides_match(
+    read: tuple[TpSlAttachment | None, TpSlAttachment | None] | None,
+    *,
+    take_profit: Decimal | None,
+    stop_loss: Decimal | None,
+) -> bool:
+    if read is None:
+        return take_profit is None and stop_loss is None
+    return _attachment_price(read[0]) == take_profit and _attachment_price(read[1]) == stop_loss
+
+
+async def _await_open_position(
+    adapter: CcxtAdapter, symbol: str, *, timeout: float = 20.0
+) -> tuple[Position | None, BaseException | None]:
+    """Poll until the venue reports an open leg with an id for *symbol*."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    error: BaseException | None = None
+    while loop.time() < deadline:
+        try:
+            positions = await adapter.fetch_positions()
+        except Exception as exc:
+            error = exc
+        else:
+            error = None
+            match = next(
+                (entry for entry in positions if entry.instrument.platform_symbol == symbol),
+                None,
+            )
+            if match is not None and match.position_id:
+                return match, None
+        await asyncio.sleep(1)
+    return None, error
+
+
+async def _protection_pass(
+    adapter: CcxtAdapter,
+    instrument: Instrument,
+    quantity: Decimal,
+    report: Report,
+) -> None:
+    """Exercise the position TP/SL set, get, and clear contract end to end."""
+    capability = adapter.position_protection_capability(instrument)
+    report.check("protection.capability", capability.supported, f"supported={capability.supported}")
+    if not capability.supported:
+        return
+
+    symbol = instrument.platform_symbol
+    if symbol is None:
+        report.check("protection.symbol", False, "instrument has no platform symbol")
+        return
+    try:
+        positions = await adapter.fetch_positions()
+    except Exception as exc:
+        report.check("protection.flat", False, _error(exc))
+        return
+    open_legs = [entry for entry in positions if entry.instrument.platform_symbol == symbol]
+    report.check(
+        "protection.flat",
+        not open_legs,
+        f"open_legs={len(open_legs)}" if open_legs else "no open leg",
+    )
+    if open_legs:
+        return
+
+    try:
+        ticker = await adapter.fetch_ticker(instrument)
+    except Exception as exc:
+        report.check("protection.ticker", False, _error(exc))
+        return
+    mid = _mid_price(ticker)
+    if mid is None or mid <= 0:
+        report.check("protection.ticker", False, "no mid, last, or mark price")
+        return
+    report.info("protection.ticker", f"mid={mid}")
+
+    client = adapter._require_client()
+    stop_price = Decimal(adapter._format_price(client, symbol, mid * Decimal("0.90")))
+    take_profit_price = Decimal(adapter._format_price(client, symbol, mid * Decimal("1.10")))
+
+    position: Position | None = None
+    position_id: str | None = None
+    try:
+        opened = UnifiedOrder(
+            instrument=instrument,
+            order_type=OrderType.MARKET,
+            side=OrderSide.BUY,
+            quantity=quantity,
+            time_in_force=TimeInForce.GTC,
+            client_order_id=str(uuid.uuid4()),
+        )
+        try:
+            await adapter.place_order(opened)
+        except Exception as exc:
+            report.check("protection.open", False, _error(exc))
+            return
+        await _await_status(
+            adapter,
+            opened.client_order_id,
+            (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED),
+            label="protection.open_status",
+            report=report,
+        )
+        position, error = await _await_open_position(adapter, symbol)
+        if position is None or position.position_id is None:
+            detail = _error(error) if error is not None else "venue reported no position id"
+            report.check("protection.open", False, detail)
+            return
+        position_id = position.position_id
+        report.check(
+            "protection.open",
+            True,
+            f"position_id={position_id} quantity={position.quantity}",
+        )
+
+        try:
+            empty = await adapter.get_position_tpsl(instrument, position_id)
+        except Exception as exc:
+            report.check("protection.get_empty", False, _error(exc))
+            return
+        report.check("protection.get_empty", empty == (None, None), f"read={_tpsl_detail(empty)}")
+
+        try:
+            await adapter.modify_position_tpsl(
+                instrument,
+                position_id,
+                stop_loss=TpSlAttachment(trigger_price=stop_price),
+                trigger_basis=TrailingBasis.MARK,
+            )
+            stop_read = await adapter.get_position_tpsl(instrument, position_id)
+        except Exception as exc:
+            report.check("protection.stop_set", False, _error(exc))
+            return
+        report.check(
+            "protection.stop_set",
+            _sides_match(stop_read, take_profit=None, stop_loss=stop_price),
+            f"read={_tpsl_detail(stop_read)}",
+        )
+
+        try:
+            await adapter.modify_position_tpsl(
+                instrument,
+                position_id,
+                take_profit=TpSlAttachment(trigger_price=take_profit_price),
+                trigger_basis=TrailingBasis.LAST,
+            )
+            both_read = await adapter.get_position_tpsl(instrument, position_id)
+        except Exception as exc:
+            report.check("protection.take_profit_set", False, _error(exc))
+            return
+        report.check(
+            "protection.take_profit_set",
+            _sides_match(both_read, take_profit=take_profit_price, stop_loss=stop_price),
+            f"read={_tpsl_detail(both_read)}",
+        )
+
+        try:
+            mirror = await adapter.fetch_open_orders()
+        except Exception as exc:
+            report.check("protection.mirror_clean", False, _error(exc))
+        else:
+            report.check(
+                "protection.mirror_clean",
+                not mirror,
+                f"open_orders={len(mirror)}; protective orders stay out of the mirror",
+            )
+
+        try:
+            await adapter.clear_position_tpsl(instrument, position_id, stop_loss=True)
+            stop_cleared = await adapter.get_position_tpsl(instrument, position_id)
+        except Exception as exc:
+            report.check("protection.clear_stop", False, _error(exc))
+            return
+        report.check(
+            "protection.clear_stop",
+            _sides_match(stop_cleared, take_profit=take_profit_price, stop_loss=None),
+            f"read={_tpsl_detail(stop_cleared)}",
+        )
+
+        try:
+            await adapter.clear_position_tpsl(instrument, position_id, take_profit=True)
+            cleared = await adapter.get_position_tpsl(instrument, position_id)
+        except Exception as exc:
+            report.check("protection.clear_take_profit", False, _error(exc))
+            return
+        report.check(
+            "protection.clear_take_profit",
+            cleared == (None, None),
+            f"read={_tpsl_detail(cleared)}",
+        )
+    finally:
+        if position_id is not None:
+            try:
+                await adapter.clear_position_tpsl(
+                    instrument, position_id, take_profit=True, stop_loss=True
+                )
+            except Exception as exc:
+                report.info("protection.clear_cleanup", _error(exc))
+        if position is not None:
+            close = UnifiedOrder(
+                instrument=instrument,
+                order_type=OrderType.MARKET,
+                side=OrderSide.SELL,
+                quantity=abs(position.quantity),
+                time_in_force=TimeInForce.GTC,
+                client_order_id=str(uuid.uuid4()),
+                reduce_only=True,
+            )
+            try:
+                await adapter.place_order(close)
+            except Exception as exc:
+                report.check("protection.close", False, _error(exc))
+            else:
+                await _await_status(
+                    adapter,
+                    close.client_order_id,
+                    (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED),
+                    label="protection.close",
+                    report=report,
+                )
+
+
+async def _trailing_pass(
+    adapter: CcxtAdapter,
+    instrument: Instrument,
+    quantity: Decimal,
+    report: Report,
+) -> None:
+    """Prove core synthetic trailing over OKX owned protection end to end."""
+    capability = adapter.position_protection_capability(instrument)
+    report.check(
+        "trailing.protection_capability", capability.supported, f"supported={capability.supported}"
+    )
+    if not capability.supported:
+        return
+
+    symbol = instrument.platform_symbol
+    if symbol is None:
+        report.check("trailing.symbol", False, "instrument has no platform symbol")
+        return
+    try:
+        positions = await adapter.fetch_positions()
+    except Exception as exc:
+        report.check("trailing.flat", False, _error(exc))
+        return
+    open_legs = [entry for entry in positions if entry.instrument.platform_symbol == symbol]
+    report.check(
+        "trailing.flat",
+        not open_legs,
+        f"open_legs={len(open_legs)}" if open_legs else "no open leg",
+    )
+    if open_legs:
+        return
+
+    try:
+        ticker = await adapter.fetch_ticker(instrument)
+    except Exception as exc:
+        report.check("trailing.ticker", False, _error(exc))
+        return
+    mid = _mid_price(ticker)
+    if mid is None or mid <= 0:
+        report.check("trailing.ticker", False, "no mid, last, or mark price")
+        return
+    report.info("trailing.ticker", f"mid={mid}")
+
+    position: Position | None = None
+    position_id: str | None = None
+    store: SQLiteStateStore | None = None
+    try:
+        opened = UnifiedOrder(
+            instrument=instrument,
+            order_type=OrderType.MARKET,
+            side=OrderSide.BUY,
+            quantity=quantity,
+            time_in_force=TimeInForce.GTC,
+            client_order_id=str(uuid.uuid4()),
+        )
+        try:
+            await adapter.place_order(opened)
+        except Exception as exc:
+            report.check("trailing.open", False, _error(exc))
+            return
+        await _await_status(
+            adapter,
+            opened.client_order_id,
+            (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED),
+            label="trailing.open_status",
+            report=report,
+        )
+        position, error = await _await_open_position(adapter, symbol)
+        if position is None or position.position_id is None:
+            detail = _error(error) if error is not None else "venue reported no position id"
+            report.check("trailing.open", False, detail)
+            return
+        position_id = position.position_id
+        report.check(
+            "trailing.open",
+            True,
+            f"position_id={position_id} quantity={position.quantity}",
+        )
+
+        store = SQLiteStateStore(":memory:")
+        await store.initialize()
+        await store.upsert_position(position)
+
+        async def reserve_rate_limit() -> bool:
+            return True
+
+        manager = TrailingManager(
+            adapter,
+            store,
+            halt_machine=HaltStateMachine(),
+            reserve_rate_limit=reserve_rate_limit,
+            event_bus=EventBus(),
+        )
+        trailing_spec = TrailingSpec(
+            offset_type=TrailingOffsetType.PERCENT,
+            offset=Decimal("2"),
+            take_profit=ProtectionLevel(type=ProtectionLevelType.PERCENT, value=Decimal("5")),
+        )
+        try:
+            state = await manager.attach(
+                TrailingRequest(instrument, trailing_spec, position_id=position_id)
+            )
+        except Exception as exc:
+            report.check("trailing.attach", False, _error(exc))
+            return
+        report.check(
+            "trailing.attach",
+            state.mode is TrailingMode.SYNTHETIC and state.phase is TrailingPhase.ARMED,
+            (
+                f"mode={state.mode.value} phase={state.phase.value} "
+                f"stop={state.current_stop} take_profit={state.current_take_profit}"
+            ),
+        )
+
+        try:
+            armed = await adapter.get_position_tpsl(instrument, position_id)
+        except Exception as exc:
+            report.check("trailing.attach_protection", False, _error(exc))
+            return
+        report.check(
+            "trailing.attach_protection",
+            _sides_match(
+                armed, take_profit=state.current_take_profit, stop_loss=state.current_stop
+            ),
+            f"read={_tpsl_detail(armed)}",
+        )
+
+        initial_stop = state.current_stop
+        bumped_price = mid * Decimal("1.05")
+        bumped = Ticker(last=bumped_price, bid=bumped_price)
+        try:
+            updated = await manager.on_ticker(state.trailing_id, bumped)
+        except Exception as exc:
+            report.check("trailing.ratchet", False, _error(exc))
+            return
+        advanced = (
+            updated is not None
+            and updated.current_stop is not None
+            and initial_stop is not None
+            and updated.current_stop > initial_stop
+        )
+        report.check(
+            "trailing.ratchet",
+            advanced,
+            (
+                f"stop={updated.current_stop if updated else None} "
+                f"initial={initial_stop} "
+                f"reprices={updated.reprice_count if updated else None}"
+            ),
+        )
+        if updated is None:
+            return
+
+        try:
+            repriced = await adapter.get_position_tpsl(instrument, position_id)
+        except Exception as exc:
+            report.check("trailing.ratchet_protection", False, _error(exc))
+            return
+        report.check(
+            "trailing.ratchet_protection",
+            _sides_match(
+                repriced,
+                take_profit=updated.current_take_profit,
+                stop_loss=updated.current_stop,
+            ),
+            f"read={_tpsl_detail(repriced)}",
+        )
+
+        try:
+            mirror = await adapter.fetch_open_orders()
+        except Exception as exc:
+            report.check("trailing.mirror_clean", False, _error(exc))
+        else:
+            report.check(
+                "trailing.mirror_clean",
+                not mirror,
+                f"open_orders={len(mirror)}; protective orders stay out of the mirror",
+            )
+
+        try:
+            cancelled = await manager.cancel(state.trailing_id, clear_protection=True)
+        except Exception as exc:
+            report.check("trailing.cancel", False, _error(exc))
+            return
+        report.check(
+            "trailing.cancel",
+            cancelled.phase is TrailingPhase.CANCELLED,
+            f"phase={cancelled.phase.value}",
+        )
+
+        try:
+            cleared = await adapter.get_position_tpsl(instrument, position_id)
+        except Exception as exc:
+            report.check("trailing.cancel_clear", False, _error(exc))
+            return
+        report.check(
+            "trailing.cancel_clear",
+            cleared == (None, None),
+            f"read={_tpsl_detail(cleared)}",
+        )
+    finally:
+        if store is not None:
+            await store.close()
+        if position_id is not None:
+            try:
+                await adapter.clear_position_tpsl(
+                    instrument, position_id, take_profit=True, stop_loss=True
+                )
+            except Exception as exc:
+                report.info("trailing.clear_cleanup", _error(exc))
+        if position is not None:
+            close = UnifiedOrder(
+                instrument=instrument,
+                order_type=OrderType.MARKET,
+                side=OrderSide.SELL,
+                quantity=abs(position.quantity),
+                time_in_force=TimeInForce.GTC,
+                client_order_id=str(uuid.uuid4()),
+                reduce_only=True,
+            )
+            try:
+                await adapter.place_order(close)
+            except Exception as exc:
+                report.check("trailing.close", False, _error(exc))
+            else:
+                await _await_status(
+                    adapter,
+                    close.client_order_id,
+                    (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED),
+                    label="trailing.close",
+                    report=report,
+                )
+
+
 async def _cleanup(adapter: CcxtAdapter, client_order_ids: list[str], report: Report) -> None:
     for client_order_id in reversed(client_order_ids):
         try:
@@ -640,6 +1127,16 @@ async def _run(args: argparse.Namespace) -> int:
         if args.streams:
             assert collector is not None
             await _stream_pass(adapter, instrument, args.quantity, resting, collector, report)
+            await _read_account(adapter, report)
+            return report.exit_code
+
+        if args.protection:
+            await _protection_pass(adapter, instrument, args.quantity, report)
+            await _read_account(adapter, report)
+            return report.exit_code
+
+        if args.trailing:
+            await _trailing_pass(adapter, instrument, args.quantity, report)
             await _read_account(adapter, report)
             return report.exit_code
 
@@ -715,13 +1212,24 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="place a small market order and confirm a fill joins; implies --execute",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--streams",
         action="store_true",
         help="validate private streams for the shipped profile; places and cancels orders",
     )
+    mode.add_argument(
+        "--protection",
+        action="store_true",
+        help="open one position and exercise the position TP/SL contract; implies --execute",
+    )
+    mode.add_argument(
+        "--trailing",
+        action="store_true",
+        help="open one position and exercise synthetic trailing; implies --execute",
+    )
     args = parser.parse_args(argv)
-    if args.market_order:
+    if args.market_order or args.protection or args.trailing:
         args.execute = True
     return asyncio.run(_run(args))
 

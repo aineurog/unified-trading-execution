@@ -28,10 +28,22 @@ conformance run passed every check, and the run is recorded with its evidence at
 `certifications/okx-swap-linear.md`. Promotion to `certified` still needs sign
 off.
 
-Position protection and native position scoped trailing are explicitly
-unsupported. Calls raise `NotImplementedError` instead of reporting a false
-absence. Synthetic trailing is unavailable because it needs position
-protection.
+OKX linear swaps in a net account implement position protection as owned
+`conditional` and `oco` algo orders sized with `closeFraction="1"`, so a trigger
+closes the whole net position. Set, get, and clear are available, an unmentioned
+side keeps its price and trigger type, and only market execution on trigger with
+a `last` or `mark` basis is accepted. The shipped profile does not certify
+`PROTECTION` yet, so the capability matrix stays denied until a recorded demo run
+is appended; every other reviewed profile raises `NotImplementedError` instead
+of reporting a false absence.
+
+Synthetic trailing runs on that protection with no OKX specific adapter code.
+Core auto routing sends a trailing request to synthetic mode because no native
+position scoped trail is proven, writes the stop through the owned protection,
+and preserves a static take profit through the merge. A ratchet rewrites the
+stop and re-places the pair as an `oco`. Native `move_order_stop` is explicitly
+unsupported, and the matrix reports `TRAILING` only after the profile certifies
+both protection and trailing.
 
 Private streams are implemented behind `STREAMS` evidence: a profile that
 certifies them builds the client from `ccxt.pro` and supervises order, fill,
@@ -89,8 +101,9 @@ pytest packages/adapter-ccxt/tests/
 The suite covers profile selection, capability reporting, Kraken spot and OKX
 linear swap order translation, trigger orders, recovery, reconciliation, market
 data, rate limits, the read only probe, private stream translation and
-supervision, and the explicit unsupported contract for protection and trailing.
-It uses deterministic fakes for the vendor client; no live account is used.
+supervision, the owned position protection contract, synthetic trailing over
+that protection, and the explicit unsupported native trailing contract. It uses
+deterministic fakes for the vendor client; no live account is used.
 
 ## Demo conformance
 
@@ -111,12 +124,33 @@ python packages/adapter-ccxt/conformance/okx_swap_linear_demo.py --market-order
 
 # Validate private streams for the shipped profile
 python packages/adapter-ccxt/conformance/okx_swap_linear_demo.py --streams
+
+# Exercise position TP/SL set, get, and clear on one opened position
+python packages/adapter-ccxt/conformance/okx_swap_linear_demo.py --protection
+
+# Exercise synthetic trailing over the owned protection on one opened position
+python packages/adapter-ccxt/conformance/okx_swap_linear_demo.py --trailing
 ```
 
 The `--streams` pass builds the client from `ccxt.pro` under the shipped
 profile, then places and cancels orders and confirms that the supervisor
 publishes the open, cancelled, and filled states, the fill, the position, and
 the balance before the run exits. It places and cancels real demo orders.
+
+The `--protection` pass requires a flat instrument, opens one market position,
+then reads empty protection, sets a stop loss, sets a take profit while keeping
+the stop, confirms the orders stay out of the order mirror, clears each side,
+and reads empty again. It clears owned protection and closes the position reduce
+only on the way out, even when a step fails.
+
+The `--trailing` pass also requires a flat instrument and opens one market
+position, then attaches a 2 percent synthetic trail with a static 5 percent take
+profit through the real core manager. It confirms the state is synthetic and
+armed, the stop and take profit are on the venue, a ratchet moves the stop while
+keeping the take profit, and cancelling with clear removes the owned protection.
+It clears protection and closes the position reduce only on the way out, even
+when a step fails. `--streams`, `--protection`, and `--trailing` are mutually
+exclusive, and `--protection` and `--trailing` imply `--execute`.
 
 Every step prints one `PASS`, `FAIL`, or `SKIP` line, and the process exits non
 zero when a check fails. Resting orders are cancelled on exit. Add `--symbol`
