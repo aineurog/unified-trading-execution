@@ -22,11 +22,10 @@ environment at the pinned release, so validation needs a documented live test
 with minimal funds or a substitute venue.
 
 The second reviewed profile is OKX linear swaps in the demo environment, in net
-account mode, recorded as `sandbox_validated`. It replaces Kraken spot as the
-venue validation substitute because Kraken offers no test environment. A demo
-conformance run passed every check, and the run is recorded with its evidence at
-`certifications/okx-swap-linear.md`. Promotion to `certified` still needs sign
-off.
+account mode, recorded as `certified`. It replaces Kraken spot as the venue
+validation substitute because Kraken offers no test environment. Demo
+conformance runs passed every check, and the runs are recorded with their
+evidence at `certifications/okx-swap-linear.md`.
 
 OKX linear swaps in a net account implement position protection as owned
 `conditional` and `oco` algo orders sized with `closeFraction="1"`, so a trigger

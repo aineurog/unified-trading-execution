@@ -9,11 +9,10 @@
 | `subtype` | `linear` |
 | `environment` | `demo` |
 | `account_modes` | `{"net"}` |
-| Shipped status | `sandbox_validated` |
+| Shipped status | `certified` |
 
-The shipped allowlist entry is `SANDBOX_VALIDATED`, so a client can be
-constructed for the demo environment. It is not yet `CERTIFIED`; that needs
-sign off on the recorded run below.
+The shipped allowlist entry is `CERTIFIED`, signed off on 2026-12-04 after the
+recorded demo runs below. It stays demo only; live funds need their own review.
 
 ## Why this profile
 
@@ -316,12 +315,10 @@ synthetic tick derived from the live price, and closed the position.
 | trailing.close | pass, `FILLED` |
 | final balances and positions | available, 4 currencies, 0 open legs |
 
-## Remaining promotion steps
+## Promotion record
 
-To move this profile past `sandbox_validated`:
-
-1. Sign off on the recorded demo runs and the documented limitations.
-2. Promote to `certified` and keep the record with the release.
-
-Position protection and synthetic trailing are certified by the recorded
-`--protection` and `--trailing` runs above.
+Promoted from `sandbox_validated` to `certified` on 2026-12-04, after the
+recorded demo runs above and sign off on the documented limitations. Position
+protection and synthetic trailing are certified by the recorded `--protection`
+and `--trailing` runs. The profile remains demo only and net account mode only;
+a live profile needs its own review and a test with real funds.

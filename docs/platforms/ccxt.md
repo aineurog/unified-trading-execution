@@ -79,7 +79,7 @@ The shipped allowlist contains two entries:
 | Profile | Status | Usable |
 | --- | --- | --- |
 | Kraken spot, live | `candidate` | No |
-| OKX linear swaps, demo, net account mode | `sandbox_validated` | Yes |
+| OKX linear swaps, demo, net account mode | `certified` | Yes |
 
 Because a `candidate` profile is denied, this raises:
 
@@ -616,7 +616,7 @@ truncated message cross the boundary.
 
 - No shipped profile is enabled for live funds. Kraken spot is a `candidate`.
   OKX linear swaps are usable only in the demo environment and only in net
-  account mode, and are sandbox validated by a recorded demo run.
+  account mode, and are certified after the recorded demo runs.
 - Position protection is certified for OKX linear swaps in a net account by the
   recorded demo run. Every other reviewed profile is unsupported.
 - Native position scoped trailing is unsupported. Synthetic trailing is

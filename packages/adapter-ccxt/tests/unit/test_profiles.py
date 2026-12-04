@@ -52,7 +52,7 @@ class TestShippedAllowlist:
 
         okx = DEFAULT_PROFILE_REGISTRY.lookup(_okx_demo_linear())
         assert okx is not None
-        assert okx.status is CertificationStatus.SANDBOX_VALIDATED
+        assert okx.status is CertificationStatus.CERTIFIED
         assert okx.is_usable is True
         assert okx.certifies(ProfileCapability.ORDER_TYPES)
         assert okx.certifies(ProfileCapability.CLIENT_ORDER_ID)
@@ -70,7 +70,7 @@ class TestShippedAllowlist:
 
     def test_okx_demo_linear_profile_resolves(self) -> None:
         profile = resolve_profile(_okx_demo_linear(), account_mode="net")
-        assert profile.status is CertificationStatus.SANDBOX_VALIDATED
+        assert profile.status is CertificationStatus.CERTIFIED
 
     def test_okx_profile_denies_a_hedge_account(self) -> None:
         with pytest.raises(UnsupportedProfileError, match="does not permit"):

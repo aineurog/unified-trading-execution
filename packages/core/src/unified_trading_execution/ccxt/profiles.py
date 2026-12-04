@@ -236,7 +236,7 @@ DEFAULT_PROFILE_REGISTRY = CcxtProfileRegistry(
                 "linear",
                 CcxtEnvironment.DEMO,
             ),
-            status=CertificationStatus.SANDBOX_VALIDATED,
+            status=CertificationStatus.CERTIFIED,
             capabilities=frozenset(
                 {
                     ProfileCapability.ORDER_TYPES,
