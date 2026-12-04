@@ -973,6 +973,10 @@ async def _trailing_pass(
         )
 
         initial_stop = state.current_stop
+        # The engine reprices on a ticker cadence, never immediately after
+        # attach. A short settle keeps the synthetic tick representative and
+        # lets the fresh algo order become cancelable at the venue.
+        await asyncio.sleep(2.0)
         bumped_price = mid * Decimal("1.05")
         bumped = Ticker(last=bumped_price, bid=bumped_price)
         try:
@@ -986,15 +990,25 @@ async def _trailing_pass(
             and initial_stop is not None
             and updated.current_stop > initial_stop
         )
-        report.check(
-            "trailing.ratchet",
-            advanced,
-            (
+        if advanced:
+            detail = (
+                f"stop={updated.current_stop} initial={initial_stop} "
+                f"reprices={updated.reprice_count}"
+            )
+        else:
+            try:
+                after_read = await adapter.get_position_tpsl(instrument, position_id)
+            except Exception as exc:
+                after_detail = _error(exc)
+            else:
+                after_detail = _tpsl_detail(after_read)
+            detail = (
                 f"stop={updated.current_stop if updated else None} "
-                f"initial={initial_stop} "
-                f"reprices={updated.reprice_count if updated else None}"
-            ),
-        )
+                f"phase={updated.phase.value if updated else None} "
+                f"error={updated.last_error if updated else None} "
+                f"protection={after_detail}"
+            )
+        report.check("trailing.ratchet", advanced, detail)
         if updated is None:
             return
 

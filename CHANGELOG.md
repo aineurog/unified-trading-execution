@@ -85,6 +85,12 @@ versioning once it reaches a stable API.
 
 ### Fixed
 
+- OKX protective order replacement now tolerates venue listing lag. A cancelled
+  algo order can linger in the pending listing for a couple of seconds, which
+  previously tripped the cancel confirmation and left the position without
+  protection during a reprice. The confirmation window is wider, and the demo
+  harness lets a freshly placed protection settle before it advances the
+  synthetic tick.
 - OKX streamed orders reuse the REST translator with the venue identity, so the
   32 character client id is rewritten to the dashed UUID and the raw `state`
   drives the status instead of being read from an absent CCXT field.

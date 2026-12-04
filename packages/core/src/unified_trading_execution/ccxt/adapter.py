@@ -169,9 +169,11 @@ _OKX_MAX_ENTRIES_PER_REQUEST = 100
 
 # A replaced protective order must be gone from the venue before its
 # replacement is placed, or the position briefly carries two triggers. Cancel
-# confirmation polls the owned set a few times before giving up.
-_PROTECTION_CANCEL_ATTEMPTS = 5
-_PROTECTION_CANCEL_INTERVAL_SECONDS = 0.2
+# confirmation polls the owned set before giving up. OKX algo listings are
+# eventually consistent, so a freshly cancelled order can linger for a couple of
+# seconds; the window is sized to tolerate that before refusing to replace.
+_PROTECTION_CANCEL_ATTEMPTS = 10
+_PROTECTION_CANCEL_INTERVAL_SECONDS = 0.5
 
 OHLCV_PAGE_SIZE = 500
 MAX_OHLCV_PAGES = 20

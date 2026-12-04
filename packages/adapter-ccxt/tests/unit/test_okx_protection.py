@@ -17,6 +17,7 @@ import ccxt.async_support as ccxt_async
 import pytest
 from ccxt.base import errors as ccxt_errors
 
+import unified_trading_execution.ccxt.adapter as ccxt_adapter_module
 from unified_trading_execution.ccxt.adapter import CcxtAdapter
 from unified_trading_execution.ccxt.config import CcxtConfig
 from unified_trading_execution.ccxt.profiles import (
@@ -95,6 +96,9 @@ class FakeOkxProtectionExchange:
         self.cancel_error: BaseException | None = None
         self._algo_seq = 0
         self.create_error: BaseException | None = None
+        # A cancelled order can linger in the venue listing for a few polls.
+        self.cancel_lag_polls = 0
+        self.lagging: list[list[Any]] = []
 
     def set_sandbox_mode(self, enabled: bool) -> None:
         self.calls.append(("sandbox", enabled))
@@ -203,9 +207,16 @@ class FakeOkxProtectionExchange:
             raise self.open_error
         ord_type = params.get("ordType")
         if ord_type in ("conditional", "oco"):
-            return [
+            visible = [
                 dict(entry) for entry in self.protection if entry["info"]["ordType"] == ord_type
             ]
+            for item in self.lagging:
+                entry, remaining = item
+                if remaining > 0 and entry["info"]["ordType"] == ord_type:
+                    visible.append(dict(entry))
+                    item[1] = remaining - 1
+            self.lagging = [item for item in self.lagging if item[1] > 0]
+            return visible
         if params.get("trigger"):
             return [dict(entry) for entry in self.protection]
         return []
@@ -217,6 +228,8 @@ class FakeOkxProtectionExchange:
         for index, entry in enumerate(self.protection):
             if entry["info"].get("algoClOrdId") == order_id or entry["id"] == order_id:
                 del self.protection[index]
+                if self.cancel_lag_polls > 0:
+                    self.lagging.append([entry, self.cancel_lag_polls])
                 return {"id": order_id}
         raise ccxt_errors.OrderNotFound(order_id)
 
@@ -562,6 +575,48 @@ async def test_modify_rejects_a_limit_trigger_before_any_venue_call(
 
     assert exchange.count("fetch_positions") == 0
     assert exchange.creates() == []
+
+
+async def test_modify_tolerates_a_lagging_cancelled_order(
+    factory: RecordingFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ccxt_adapter_module, "_PROTECTION_CANCEL_INTERVAL_SECONDS", 0.0)
+    adapter, exchange = await connected(factory)
+    await adapter.modify_position_tpsl(
+        BTC_USD_SWAP, POSITION_ID, take_profit=take_profit(), stop_loss=stop()
+    )
+    creates_before = len(exchange.creates())
+    exchange.cancel_lag_polls = 3
+
+    await adapter.modify_position_tpsl(BTC_USD_SWAP, POSITION_ID, stop_loss=stop("49500"))
+
+    assert len(exchange.creates()) == creates_before + 1
+    (_, order_type, _, _, _, params) = exchange.creates()[-1]
+    assert order_type == "oco"
+    assert params["takeProfitPrice"] == "51000"
+    assert params["stopLossPrice"] == "49500"
+    read = await adapter.get_position_tpsl(BTC_USD_SWAP, POSITION_ID)
+    assert read is not None
+    assert read[0] is not None and read[0].trigger_price == Decimal("51000")
+    assert read[1] is not None and read[1].trigger_price == Decimal("49500")
+
+
+async def test_modify_refuses_to_replace_when_a_cancel_never_clears(
+    factory: RecordingFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ccxt_adapter_module, "_PROTECTION_CANCEL_ATTEMPTS", 3)
+    monkeypatch.setattr(ccxt_adapter_module, "_PROTECTION_CANCEL_INTERVAL_SECONDS", 0.0)
+    adapter, exchange = await connected(factory)
+    await adapter.modify_position_tpsl(BTC_USD_SWAP, POSITION_ID, stop_loss=stop())
+    creates_before = len(exchange.creates())
+    exchange.cancel_lag_polls = 100
+
+    with pytest.raises(PlatformError, match="did not cancel"):
+        await adapter.modify_position_tpsl(BTC_USD_SWAP, POSITION_ID, stop_loss=stop("49500"))
+
+    assert len(exchange.creates()) == creates_before
 
 
 async def test_listing_failure_maps_to_a_connection_error(
