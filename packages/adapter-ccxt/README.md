@@ -32,18 +32,20 @@ OKX linear swaps in a net account implement position protection as owned
 `conditional` and `oco` algo orders sized with `closeFraction="1"`, so a trigger
 closes the whole net position. Set, get, and clear are available, an unmentioned
 side keeps its price and trigger type, and only market execution on trigger with
-a `last` or `mark` basis is accepted. The shipped profile does not certify
-`PROTECTION` yet, so the capability matrix stays denied until a recorded demo run
-is appended; every other reviewed profile raises `NotImplementedError` instead
-of reporting a false absence.
+a `last` or `mark` basis is accepted. The recorded `--protection` demo run
+certifies `PROTECTION` for the shipped profile; every other reviewed profile
+raises `NotImplementedError` instead of reporting a false absence. Before
+cancelling, set and partial clear check every remaining trigger against a fresh
+quote, so a trigger on the wrong side of the market is refused while the
+position keeps its protection.
 
 Synthetic trailing runs on that protection with no OKX specific adapter code.
 Core auto routing sends a trailing request to synthetic mode because no native
 position scoped trail is proven, writes the stop through the owned protection,
 and preserves a static take profit through the merge. A ratchet rewrites the
 stop and re-places the pair as an `oco`. Native `move_order_stop` is explicitly
-unsupported, and the matrix reports `TRAILING` only after the profile certifies
-both protection and trailing.
+unsupported. The recorded `--trailing` demo run certifies `TRAILING`, and the
+matrix reports it because the profile certifies both protection and trailing.
 
 Private streams are implemented behind `STREAMS` evidence: a profile that
 certifies them builds the client from `ccxt.pro` and supervises order, fill,

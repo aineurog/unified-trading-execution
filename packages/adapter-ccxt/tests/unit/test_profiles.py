@@ -59,7 +59,8 @@ class TestShippedAllowlist:
         assert okx.certifies(ProfileCapability.POSITION_IDENTITY)
         assert okx.certifies(ProfileCapability.RECONCILIATION)
         assert okx.certifies(ProfileCapability.MARKET_DATA)
-        assert not okx.certifies(ProfileCapability.PROTECTION)
+        assert okx.certifies(ProfileCapability.PROTECTION)
+        assert okx.certifies(ProfileCapability.TRAILING)
         assert okx.certifies(ProfileCapability.STREAMS)
         assert okx.account_modes == frozenset({"net"})
 

@@ -50,15 +50,13 @@ Certified:
 - `POSITION_IDENTITY`
 - `RECONCILIATION`
 - `MARKET_DATA`
+- `PROTECTION`
+- `TRAILING`
 - `STREAMS`
 
-Not certified:
-
-- `PROTECTION`: implemented as owned algorithm orders and mock tested; pending
-  a recorded `--protection` demo run. See Position protection below.
-- `TRAILING`: no native position scoped trailing evidence. Synthetic trailing is
-  implemented over the owned protection and mock tested; pending recorded
-  `--protection` and `--trailing` demo runs. See Trailing below.
+`PROTECTION` is certified by the recorded `--protection` run and `TRAILING` by
+the recorded `--trailing` run below. Native position scoped trailing stays
+unsupported; the certified trailing is synthetic over the owned protection.
 
 ## Environment
 
@@ -202,8 +200,7 @@ wrong side of the market is refused while the position keeps its protection
 instead of losing it to a venue rejection.
 
 The trigger basis may be `last` or `mark`; any other basis is omitted so the
-venue default applies. The implementation is mock tested, and the capability
-matrix stays denied until the recorded run below.
+venue default applies. Certified by the recorded `--protection` run below.
 
 ## Trailing
 
@@ -220,8 +217,8 @@ re-placed as an `oco`. `closeFraction="1"` closes the whole net leg, so a partia
 reduction leaves the stop valid and core does not resize. The trigger basis
 resolves to `last`, which is in the protection basis set.
 
-The matrix reports `TRAILING` only after the profile certifies both `PROTECTION`
-and `TRAILING`, so it stays denied until the recorded runs below are appended.
+The matrix reports `TRAILING` only when the profile certifies both `PROTECTION`
+and `TRAILING`, which the recorded runs below satisfy.
 
 ## Recorded demo run
 
@@ -281,24 +278,50 @@ The operator confirmed no resting orders or positions remained after the run.
 Every status came through the private stream, so the open, partially filled,
 filled, and cancelled transitions were observed live rather than polled.
 
+Two further passes were recorded on the same demo account and instrument. The
+`--protection` pass ran with a mid price of `0.05586525`, opened one market
+position, exercised set, get, and clear on both sides, and closed the position.
+
+| Check | Result |
+| --- | --- |
+| protection.capability | pass, supported |
+| protection.flat | pass, no open leg |
+| protection.open | pass, position id `4155932452496273410`, quantity 1.0 |
+| protection.get_empty | pass, both sides `None` |
+| protection.stop_set | pass, read back `0.0502787` |
+| protection.take_profit_set | pass, read back stop `0.0502787` and take profit `0.0614518` |
+| protection.mirror_clean | pass, protective orders absent from the order mirror |
+| protection.clear_stop | pass, take profit preserved at `0.0614518` |
+| protection.clear_take_profit | pass, both sides `None` |
+| protection.close | pass, `FILLED` |
+| final balances and positions | available, 4 currencies, 0 open legs |
+
+The `--trailing` pass ran with a mid price of `0.0550495`, after the adapter
+gained the price check that runs before a cancel. It attached synthetic trailing,
+advanced one
+synthetic tick derived from the live price, and closed the position.
+
+| Check | Result |
+| --- | --- |
+| trailing.protection_capability | pass, supported |
+| trailing.flat | pass, no open leg |
+| trailing.open | pass, position id `4155932452496273410`, quantity 1.0 |
+| trailing.attach | pass, `SYNTHETIC`, `ARMED`, stop `0.0539686`, take profit `0.0578135` |
+| trailing.attach_protection | pass, both sides read back |
+| trailing.ratchet | pass, stop raised to `0.0544803`, one reprice |
+| trailing.ratchet_protection | pass, take profit preserved at `0.0578135` |
+| trailing.mirror_clean | pass, protective orders absent from the order mirror |
+| trailing.cancel | pass, phase `cancelled` |
+| trailing.cancel_clear | pass, both sides `None` |
+| trailing.close | pass, `FILLED` |
+| final balances and positions | available, 4 currencies, 0 open legs |
+
 ## Remaining promotion steps
 
 To move this profile past `sandbox_validated`:
 
-1. Sign off on the recorded demo run and the documented limitations.
+1. Sign off on the recorded demo runs and the documented limitations.
 2. Promote to `certified` and keep the record with the release.
 
-To certify position protection:
-
-1. Run `okx_swap_linear_demo.py --protection` on the demo account, starting flat.
-2. Append the passing run with every `PASS` line and any venue message.
-3. Add `ProfileCapability.PROTECTION` to the shipped OKX entry and update the
-   profile and catalog assertions, then flip the documentation table.
-
-To certify synthetic trailing:
-
-1. Run `okx_swap_linear_demo.py --trailing` on the demo account, starting flat.
-2. Append the passing run with every `PASS` line and any venue message.
-3. Add `ProfileCapability.TRAILING` to the shipped OKX entry after protection is
-   certified, update the profile and catalog assertions, and flip the
-   documentation table.
+Position protection and synthetic trailing are certified by the recorded
+`--protection` and `--trailing` runs above.

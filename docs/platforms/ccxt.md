@@ -311,9 +311,9 @@ the runtime answer cannot drift apart.
 | Position identity | One entry per venue leg, net mode only |
 | Reconciliation | Balances, open orders, fills, and trigger joins |
 | Market data | Ticker with mark, and candles |
-| Position protection | Implemented, not yet certified: owned `conditional` and `oco` algo orders |
+| Position protection | Certified: owned `conditional` and `oco` algo orders, net mode only |
 | Native trailing | Explicitly unsupported |
-| Synthetic trailing | Implemented through the owned protection; certified with it |
+| Synthetic trailing | Certified through the owned protection |
 | Private streams | Certified; reported only while the supervisor runs |
 
 OKX linear swaps in a net account implement position protection with owned
@@ -323,9 +323,9 @@ clear are available, an unmentioned side keeps its price and trigger type, and
 only market execution on trigger is accepted. Every remaining trigger is checked
 against a fresh quote before the current protection is cancelled, so a stop on
 the wrong side of the market is refused while the position keeps its orders
-instead of being left unprotected. The trigger basis may be `last` or `mark`. The
-shipped profile does not certify `PROTECTION` yet, so the capability matrix stays
-denied until a recorded demo run is appended to the certification record.
+instead of being left unprotected. The trigger basis may be `last` or `mark`.
+The recorded `--protection` demo run certifies `PROTECTION` for the shipped
+profile.
 
 Synthetic trailing runs on top of that protection with no OKX specific adapter
 code. Core auto routing sends a trailing request to synthetic mode because the
@@ -334,8 +334,9 @@ protection, and keeps a static take profit through the merge. A ratchet rewrites
 the stop and re-places the pair as an `oco`, so the take profit is preserved.
 Because `closeFraction="1"` closes the whole net leg, a partial reduction leaves
 the stop valid without resizing. Native `move_order_stop` stays unsupported
-because its lifecycle is not proven, so the matrix reports `TRAILING` only after
-the profile certifies both protection and trailing.
+because its lifecycle is not proven. The recorded `--trailing` demo run
+certifies `TRAILING`, and the matrix reports it because the profile now certifies
+both protection and trailing.
 
 Every other reviewed profile has no proven set, get, and clear behavior: calls
 to the protection methods raise `NotImplementedError` instead of reporting a
@@ -616,12 +617,11 @@ truncated message cross the boundary.
 - No shipped profile is enabled for live funds. Kraken spot is a `candidate`.
   OKX linear swaps are usable only in the demo environment and only in net
   account mode, and are sandbox validated by a recorded demo run.
-- Position protection is implemented for OKX linear swaps in a net account but
-  not yet certified, so the matrix stays denied until a recorded demo run is
-  appended. Every other reviewed profile is unsupported.
+- Position protection is certified for OKX linear swaps in a net account by the
+  recorded demo run. Every other reviewed profile is unsupported.
 - Native position scoped trailing is unsupported. Synthetic trailing is
-  implemented over the OKX owned protection and reported only after the profile
-  certifies both protection and trailing.
+  certified over the OKX owned protection, and the matrix reports it because the
+  profile certifies both protection and trailing.
 - Private streams run only for a profile that certifies `STREAMS`. OKX linear
   swaps in the demo environment certify it; other shipped profiles do not.
   Streams never downgrade silently to polling.

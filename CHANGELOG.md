@@ -47,17 +47,17 @@ versioning once it reaches a stable API.
   deterministic client ids derived from the position and its sides. Set, get,
   and clear are available; an unmentioned side keeps its price and trigger type;
   a flat position cancels owned protection without a replacement; and limit
-  triggers are rejected before any venue call. It is not certified yet, so the
-  capability matrix stays denied until a recorded `--protection` demo run is
-  appended.
+  triggers are rejected before any venue call. Certified by the recorded
+  `--protection` demo run, so the shipped OKX profile enables `PROTECTION`.
 - Synthetic trailing over OKX owned protection, with no OKX specific trailing
   code. Core auto routing sends a trailing request to synthetic mode because no
   native position scoped trail is proven, writes the stop through the owned
   protection, and preserves a static take profit through the merge. A ratchet
   rewrites the stop and re-places the pair as an `oco`; `closeFraction="1"`
   closes the whole net leg, so a partial reduction leaves the stop valid. Native
-  `move_order_stop` stays unsupported. The matrix reports `TRAILING` once the
-  profile certifies both protection and trailing.
+  `move_order_stop` stays unsupported. Certified by the recorded `--trailing`
+  demo run, so the matrix reports `TRAILING` now that the profile certifies both
+  protection and trailing.
 - CCXT error mapping into the core hierarchy, rate limit provenance tiers, and
   a test harness at `packages/adapter-ccxt`.
 - A catalog inventory in `packages/adapter-ccxt/certifications/README.md` that
@@ -117,13 +117,11 @@ versioning once it reaches a stable API.
   only, at `sandbox_validated`. The promotion rests on the recorded run in
   `packages/adapter-ccxt/certifications/okx-swap-linear.md`. Promotion to
   `certified` still needs sign off.
-- Position protection is implemented for OKX linear swaps in a net account but
-  not certified, so the capability matrix stays denied until a recorded
-  `--protection` demo run is appended. Every other reviewed profile raises
-  `NotImplementedError` instead of reporting a false absence. Native position
-  scoped trailing is unsupported; synthetic trailing is implemented over the
-  owned protection and reported only after the profile certifies both protection
-  and trailing.
+- Position protection and synthetic trailing are certified for OKX linear swaps
+  in a net account by the recorded `--protection` and `--trailing` runs, so the
+  shipped OKX profile enables both in the capability matrix. Every other
+  reviewed profile raises `NotImplementedError` instead of reporting a false
+  absence. Native position scoped trailing is unsupported.
 - Private streams are implemented, and the OKX demo profile certifies `STREAMS`
   after the recorded demo run. Other shipped profiles keep streams unavailable,
   and streams never downgrade silently to polling.
