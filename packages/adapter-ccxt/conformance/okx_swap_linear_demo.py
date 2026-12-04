@@ -974,11 +974,35 @@ async def _trailing_pass(
 
         initial_stop = state.current_stop
         # The engine reprices on a ticker cadence, never immediately after
-        # attach. A short settle keeps the synthetic tick representative and
-        # lets the fresh algo order become cancelable at the venue.
+        # attach. A short settle lets the fresh algo order become cancelable at
+        # the venue.
         await asyncio.sleep(2.0)
-        bumped_price = mid * Decimal("1.05")
-        bumped = Ticker(last=bumped_price, bid=bumped_price)
+        # The adapter refuses a stop on the wrong side of the live market before
+        # it cancels the current protection. Read the real quote and derive a
+        # synthetic tick whose implied stop sits between the initial stop and the
+        # live price, so the ratchet raises the stop while staying below what
+        # the venue accepts.
+        try:
+            real = await adapter.fetch_ticker(instrument)
+        except Exception as exc:
+            report.check("trailing.ratchet", False, _error(exc))
+            return
+        real_prices: list[Decimal] = []
+        if real is not None:
+            real_prices = [
+                price for price in (real.last, real.mark) if price is not None and price > 0
+            ]
+        real_reference = min(real_prices) if real_prices else None
+        if initial_stop is None or real_reference is None or real_reference <= initial_stop:
+            report.check(
+                "trailing.ratchet",
+                False,
+                f"market {real_reference} cannot ratchet a stop at {initial_stop}",
+            )
+            return
+        target_stop = initial_stop + (real_reference - initial_stop) * Decimal("0.5")
+        basis_hint = target_stop / (1 - Decimal("0.02"))
+        bumped = Ticker(last=basis_hint, bid=basis_hint, ask=basis_hint, mark=basis_hint)
         try:
             updated = await manager.on_ticker(state.trailing_id, bumped)
         except Exception as exc:

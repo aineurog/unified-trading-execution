@@ -843,6 +843,14 @@ class CcxtAdapter(Adapter):
         take_profit_basis = trigger_basis if take_profit is not None else current.take_profit_basis
         stop_loss_basis = trigger_basis if stop_loss is not None else current.stop_loss_basis
 
+        await self._okx_validate_protection_prices(
+            instrument,
+            quantity,
+            take_profit=take_profit if take_profit is not None else current.take_profit,
+            stop_loss=stop_loss if stop_loss is not None else current.stop_loss,
+            take_profit_basis=take_profit_basis,
+            stop_loss_basis=stop_loss_basis,
+        )
         await self._okx_cancel_entries(client, owned)
         await self._await_okx_protection_cancelled(client, symbol=symbol, position_id=position_id)
         request = build_okx_protection_order(
@@ -921,6 +929,16 @@ class CcxtAdapter(Adapter):
 
         entry = await self._okx_position_entry(client, symbol=symbol, position_id=position_id)
         flat = entry is None or _signed_okx_position_quantity(entry) == 0
+        if not flat:
+            assert entry is not None
+            await self._okx_validate_protection_prices(
+                instrument,
+                _signed_okx_position_quantity(entry),
+                take_profit=remaining_take_profit,
+                stop_loss=remaining_stop_loss,
+                take_profit_basis=remaining_take_profit_basis,
+                stop_loss_basis=remaining_stop_loss_basis,
+            )
 
         await self._okx_cancel_entries(client, owned)
         await self._await_okx_protection_cancelled(client, symbol=symbol, position_id=position_id)
@@ -2312,6 +2330,68 @@ class CcxtAdapter(Adapter):
         if attachment is None:
             return None
         return self._format_price(client, symbol, attachment.trigger_price)
+
+    @staticmethod
+    def _okx_market_reference(ticker: Ticker, basis: TrailingBasis | None) -> Decimal | None:
+        """Return the market price a trigger of *basis* is validated against."""
+        if basis is TrailingBasis.MARK and ticker.mark is not None:
+            return ticker.mark
+        if ticker.last is not None:
+            return ticker.last
+        return ticker.mark
+
+    async def _okx_validate_protection_prices(
+        self,
+        instrument: Instrument,
+        quantity: Decimal,
+        *,
+        take_profit: TpSlAttachment | None,
+        stop_loss: TpSlAttachment | None,
+        take_profit_basis: TrailingBasis | None,
+        stop_loss_basis: TrailingBasis | None,
+    ) -> None:
+        """Reject a trigger OKX would refuse before cancelling the current ones.
+
+        OKX cancels a protective order before it places the replacement, so an
+        invalid price would leave the position unprotected. The venue rejects a
+        stop on the wrong side of the market and a take profit on the same side,
+        so both merged prices are checked against a fresh quote first. A side
+        that survives here is then cancelled and replaced as before.
+        """
+        if take_profit is None and stop_loss is None:
+            return
+        ticker = await self.fetch_ticker(instrument)
+        if ticker is None:
+            return
+        long = quantity > 0
+        if stop_loss is not None:
+            reference = self._okx_market_reference(ticker, stop_loss_basis)
+            if reference is not None:
+                price = stop_loss.trigger_price
+                if long and not price < reference:
+                    raise InvalidOrderError(
+                        f"stop loss {price} must be below the market price {reference} "
+                        "for a long OKX position"
+                    )
+                if not long and not price > reference:
+                    raise InvalidOrderError(
+                        f"stop loss {price} must be above the market price {reference} "
+                        "for a short OKX position"
+                    )
+        if take_profit is not None:
+            reference = self._okx_market_reference(ticker, take_profit_basis)
+            if reference is not None:
+                price = take_profit.trigger_price
+                if long and not price > reference:
+                    raise InvalidOrderError(
+                        f"take profit {price} must be above the market price {reference} "
+                        "for a long OKX position"
+                    )
+                if not long and not price < reference:
+                    raise InvalidOrderError(
+                        f"take profit {price} must be below the market price {reference} "
+                        "for a short OKX position"
+                    )
 
     async def _okx_closed_entries(
         self,

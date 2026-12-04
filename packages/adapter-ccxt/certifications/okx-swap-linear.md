@@ -196,7 +196,10 @@ owned protection and raises `OrderNotFoundError` instead of placing. Clear
 removes only the named sides; when a kept side shares an `oco` and the position
 is open it is re-placed as a `conditional`, and a flat position cancels owned
 orders and places nothing. Get returns `None` for a flat or absent leg and raises
-when two owned orders claim the same side.
+when two owned orders claim the same side. Before cancelling, set and partial
+clear check every remaining trigger against a fresh quote, so a stop on the
+wrong side of the market is refused while the position keeps its protection
+instead of losing it to a venue rejection.
 
 The trigger basis may be `last` or `mark`; any other basis is omitted so the
 venue default applies. The implementation is mock tested, and the capability

@@ -327,6 +327,15 @@ class OkxFake:
     async def fetch_positions(self, symbols: Any = None, params: Any = None) -> Any:
         return [dict(entry) for entry in self.positions]
 
+    async def fetch_ticker(self, symbol: Any = None) -> Any:
+        return {
+            "symbol": symbol,
+            "last": "50000",
+            "bid": "50000",
+            "ask": "50000",
+            "markPrice": "50000",
+        }
+
     async def fetch_open_orders(
         self, symbol: Any = None, since: Any = None, limit: Any = None, params: Any = None
     ) -> Any:

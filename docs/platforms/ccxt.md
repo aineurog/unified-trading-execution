@@ -320,10 +320,12 @@ OKX linear swaps in a net account implement position protection with owned
 algorithm orders: `conditional` for one side and `oco` for both, sized with
 `closeFraction="1"` so a trigger closes the whole net position. Set, get, and
 clear are available, an unmentioned side keeps its price and trigger type, and
-only market execution on trigger is accepted. The trigger basis may be `last` or
-`mark`. The shipped profile does not certify `PROTECTION` yet, so the capability
-matrix stays denied until a recorded demo run is appended to the certification
-record.
+only market execution on trigger is accepted. Every remaining trigger is checked
+against a fresh quote before the current protection is cancelled, so a stop on
+the wrong side of the market is refused while the position keeps its orders
+instead of being left unprotected. The trigger basis may be `last` or `mark`. The
+shipped profile does not certify `PROTECTION` yet, so the capability matrix stays
+denied until a recorded demo run is appended to the certification record.
 
 Synthetic trailing runs on top of that protection with no OKX specific adapter
 code. Core auto routing sends a trailing request to synthetic mode because the

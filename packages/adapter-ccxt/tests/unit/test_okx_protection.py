@@ -34,6 +34,7 @@ from unified_trading_execution.ccxt.protection import (
     okx_protection_prefix,
 )
 from unified_trading_execution.errors import (
+    InvalidOrderError,
     OrderNotFoundError,
     PlatformConnectionError,
     PlatformError,
@@ -193,6 +194,16 @@ class FakeOkxProtectionExchange:
     async def fetch_positions(self, symbols: Any = None, params: Any = None) -> Any:
         self.calls.append(("fetch_positions", params))
         return [dict(entry) for entry in self.positions]
+
+    async def fetch_ticker(self, symbol: Any = None) -> Any:
+        self.calls.append(("fetch_ticker", symbol))
+        return {
+            "symbol": symbol,
+            "last": "50000",
+            "bid": "50000",
+            "ask": "50000",
+            "markPrice": "50000",
+        }
 
     async def fetch_open_orders(
         self,
@@ -617,6 +628,38 @@ async def test_modify_refuses_to_replace_when_a_cancel_never_clears(
         await adapter.modify_position_tpsl(BTC_USD_SWAP, POSITION_ID, stop_loss=stop("49500"))
 
     assert len(exchange.creates()) == creates_before
+
+
+async def test_modify_rejects_a_stop_above_the_market_before_cancelling(
+    factory: RecordingFactory,
+) -> None:
+    adapter, exchange = await connected(factory)
+    await adapter.modify_position_tpsl(BTC_USD_SWAP, POSITION_ID, stop_loss=stop())
+    protected = [dict(entry) for entry in exchange.protection]
+    creates_before = len(exchange.creates())
+
+    with pytest.raises(InvalidOrderError, match="below the market"):
+        await adapter.modify_position_tpsl(BTC_USD_SWAP, POSITION_ID, stop_loss=stop("50500"))
+
+    assert exchange.count("cancel_order") == 0
+    assert len(exchange.creates()) == creates_before
+    assert exchange.protection == protected
+
+
+async def test_modify_rejects_a_take_profit_below_the_market_before_cancelling(
+    factory: RecordingFactory,
+) -> None:
+    adapter, exchange = await connected(factory)
+    await adapter.modify_position_tpsl(BTC_USD_SWAP, POSITION_ID, stop_loss=stop())
+    protected = [dict(entry) for entry in exchange.protection]
+
+    with pytest.raises(InvalidOrderError, match="above the market"):
+        await adapter.modify_position_tpsl(
+            BTC_USD_SWAP, POSITION_ID, take_profit=take_profit("49500")
+        )
+
+    assert exchange.count("cancel_order") == 0
+    assert exchange.protection == protected
 
 
 async def test_listing_failure_maps_to_a_connection_error(

@@ -91,6 +91,13 @@ versioning once it reaches a stable API.
   protection during a reprice. The confirmation window is wider, and the demo
   harness lets a freshly placed protection settle before it advances the
   synthetic tick.
+- OKX set, reprice, and partial clear now validate every remaining trigger
+  against a fresh quote before they cancel the current protection. A stop on the
+  wrong side of the market, or a take profit on the same side, is refused with
+  `InvalidOrderError` while the position keeps its existing orders, instead of
+  cancelling first and then having the venue reject the replacement. The
+  `--trailing` demo harness now derives its synthetic tick from the live price,
+  so the ratchet stop stays below the market the venue checks.
 - OKX streamed orders reuse the REST translator with the venue identity, so the
   32 character client id is rewritten to the dashed UUID and the raw `state`
   drives the status instead of being read from an absent CCXT field.
