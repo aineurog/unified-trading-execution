@@ -552,7 +552,7 @@ async def test_classic_listing_filters_by_client_order_id(
 ) -> None:
     adapter, exchange = await connected(factory)
 
-    await adapter._bitget_open_entries(
+    await adapter._behavior._open_entries(
         exchange, trigger=True, client_order_id=BITGET_CLIENT_ORDER_ID
     )
 
@@ -565,7 +565,7 @@ async def test_uta_listing_omits_the_client_order_filter(
 ) -> None:
     adapter, exchange = await connected(factory, uta=True)
 
-    await adapter._bitget_open_entries(
+    await adapter._behavior._open_entries(
         exchange, trigger=True, client_order_id=BITGET_CLIENT_ORDER_ID
     )
 
@@ -632,7 +632,7 @@ async def test_history_plan_query_omits_unsupported_type_parameter(
 ) -> None:
     adapter, exchange = await connected(factory)
 
-    await adapter._bitget_history_entries(
+    await adapter._behavior._history_entries(
         exchange,
         trigger=True,
         symbol=BTC_USDT_SWAP.platform_symbol,

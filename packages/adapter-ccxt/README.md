@@ -99,12 +99,21 @@ for row in report.as_rows():
 pytest packages/adapter-ccxt/tests/
 ```
 
-The suite covers profile selection, capability reporting, Kraken spot and OKX
-linear swap order translation, trigger orders, recovery, reconciliation, market
-data, rate limits, the read only probe, private stream translation and
-supervision, the owned position protection contract, synthetic trailing over
-that protection, and the explicit unsupported native trailing contract. It uses
-deterministic fakes for the vendor client; no live account is used.
+The suite covers profile selection, capability reporting, the venue behavior
+contract, Kraken spot and OKX linear swap order translation, trigger orders,
+recovery, reconciliation, market data, rate limits, the read only probe, private
+stream translation and supervision, the owned position protection contract,
+synthetic trailing over that protection, and the explicit unsupported native
+trailing contract. It uses deterministic fakes for the vendor client; no live
+account is used.
+
+The adapter resolves one venue behavior per profile from a static map in
+`unified_trading_execution/ccxt/venues/`. The generic mechanics stay in the
+adapter and the shared default; a venue module holds only its overrides. Order
+request, create reply, REST open order, stream, position, and fill translation
+are behavior hooks, so the adapter never selects a translator by exchange name.
+The contract in `tests/contract/test_venue_behavior.py` parameterizes every
+mapped behavior and fails when a declared capability is not implemented.
 
 ## Demo conformance
 
