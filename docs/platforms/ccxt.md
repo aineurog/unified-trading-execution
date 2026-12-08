@@ -1,0 +1,669 @@
+# CCXT (breadth tier)
+
+CCXT is a JavaScript and Python library that speaks a unified API to hundreds of
+crypto exchanges. The CCXT adapter in Unified Trading Execution uses that breadth
+to reach venues that do not have a dedicated adapter, without asking you to learn
+a second order API.
+
+Breadth has a cost: CCXT exposes a shared surface, but every venue has its own
+order semantics, account model, and failure modes. The adapter therefore never
+enables an exchange because CCXT lists it. A client can only be constructed for
+an exact reviewed profile, and the profile must be usable.
+
+!!! warning "Status: experimental"
+    The first slice, Kraken spot, implements order placement, order lookup,
+    cancellation, modification, instrument metadata, balances, market data, and
+    reconciliation. The shipped allowlist still records it as a `candidate`, so
+    the adapter refuses to construct a client for it by default. Promotion in
+    the shipped allowlist waits for venue validation.
+
+    The second reviewed profile is OKX linear swaps in the demo environment,
+    recorded as `certified` after the recorded demo conformance runs for
+    streams, position protection, and synthetic trailing. It is usable only
+    against the OKX demo environment and only in net account mode. Do not point
+    this adapter at live funds.
+
+## Installation
+
+The adapter ships inside the core distribution. Install the `ccxt` extra to get
+the pinned vendor library:
+
+```bash
+pip install "unified-trading-execution[ccxt]"
+```
+
+`pip install "unified-trading-execution[all]"` also installs CCXT. A plain core
+install imports `unified_trading_execution.ccxt` without loading the vendor SDK;
+the SDK is imported lazily on the first connection.
+
+The extra pins an exact CCXT release. The current pin is `ccxt==4.5.95`. Every
+version bump requires re-certification; see [Upgrades and
+re-certification](#upgrades-and-re-certification).
+
+## How a profile is selected
+
+Every constructible client matches a profile in an allowlist exactly, by
+exchange, market type, subtype, and environment:
+
+```python
+from unified_trading_execution.ccxt import CcxtMarketType, ExchangeProfileKey
+
+key = ExchangeProfileKey("kraken", CcxtMarketType.SPOT)
+```
+
+| Field | Meaning |
+| --- | --- |
+| `exchange_id` | CCXT exchange id, for example `kraken` or `coinbase` |
+| `market_type` | `spot`, `swap`, `future`, or `option` |
+| `subtype` | Product family inside a market type, such as `linear` or `inverse`; `None` for plain spot |
+| `environment` | `live`, `sandbox`, or `demo` |
+
+A profile carries an evidence status and a feature level capability set:
+
+| Status | Usable | Meaning |
+| --- | --- | --- |
+| `candidate` | No | Not yet reviewed |
+| `docs_reviewed` | Yes | Venue documentation reviewed against the adapter contract |
+| `mock_tested` | Yes | Behavior proven against deterministic mocks |
+| `sandbox_validated` | Yes | Behavior proven in a venue test environment |
+| `certified` | Yes | Behavior proven and signed off for release |
+| `suspended` | No | Withdrawn after a defect or venue change |
+| `stale` | No | Evidence no longer trusted, for example after an API change |
+
+The features are `order_types`, `client_order_id`, `position_identity`,
+`reconciliation`, `market_data`, `protection`, `trailing`, and `streams`.
+Certification is per feature: a profile can certify orders and market data while
+leaving protection or streams unsupported.
+
+The shipped allowlist contains two entries:
+
+| Profile | Status | Usable |
+| --- | --- | --- |
+| Kraken spot, live | `candidate` | No |
+| OKX linear swaps, demo, net account mode | `certified` | Yes |
+
+Because a `candidate` profile is denied, this raises:
+
+```python
+from unified_trading_execution.ccxt import CcxtAdapter, CcxtConfig
+
+CcxtAdapter(CcxtConfig("kraken"))
+# UnsupportedProfileError: Exchange profile is candidate and cannot be used
+```
+
+The OKX demo profile resolves, but only for its exact tuple and net account
+mode:
+
+```python
+from unified_trading_execution.ccxt import (
+    CcxtAdapter,
+    CcxtConfig,
+    CcxtEnvironment,
+    CcxtMarketType,
+)
+
+adapter = CcxtAdapter(
+    CcxtConfig(
+        "okx",
+        market_type=CcxtMarketType.SWAP,
+        subtype="linear",
+        environment=CcxtEnvironment.DEMO,
+        account_mode="net",
+    )
+)
+```
+
+Any other OKX environment, subtype, or account mode is denied. The evidence
+record for this profile lives at
+`packages/adapter-ccxt/certifications/okx-swap-linear.md`.
+
+This default deny is deliberate. It guarantees that no credentialed client is
+built for an unreviewed tuple.
+
+### Supplying your own registry
+
+Contributors and teams qualifying a profile can pass an explicit registry built
+from their own evidence. Build it only for the exact tuple you reviewed:
+
+```python
+from unified_trading_execution.ccxt import (
+    CcxtAdapter,
+    CcxtConfig,
+    CcxtMarketType,
+    CcxtProfileRegistry,
+    CertificationStatus,
+    ExchangeProfileKey,
+    ProfileCapability,
+    ProfileCertification,
+)
+
+key = ExchangeProfileKey("kraken", CcxtMarketType.SPOT)
+registry = CcxtProfileRegistry(
+    (
+        ProfileCertification(
+            key=key,
+            status=CertificationStatus.MOCK_TESTED,
+            capabilities=frozenset(
+                {
+                    ProfileCapability.ORDER_TYPES,
+                    ProfileCapability.CLIENT_ORDER_ID,
+                    ProfileCapability.MARKET_DATA,
+                    ProfileCapability.RECONCILIATION,
+                }
+            ),
+        ),
+    )
+)
+adapter = CcxtAdapter(CcxtConfig("kraken"), profile_registry=registry)
+```
+
+!!! warning
+    A self supplied registry bypasses the shipped allowlist. It is a tool for
+    qualification, not a claim of certification, and it does not make an
+    unsupported feature supported. Do not promote a profile in the shipped
+    registry without the review evidence the certification process requires.
+
+The registry rejects duplicate keys, the exchange families `oanda` and
+`polymarket`, and tuples already served by a first party adapter (Binance spot
+and swaps, Bybit linear and inverse swaps, Hyperliquid swaps). Use the native
+adapters for those.
+
+## Configuration
+
+All settings go through an immutable `CcxtConfig`:
+
+```python
+from unified_trading_execution.ccxt import CcxtConfig, CcxtMarketType
+
+config = CcxtConfig(
+    exchange_id="kraken",
+    market_type=CcxtMarketType.SPOT,
+    api_key="...",
+    api_secret="...",
+    account_id="kraken-spot-main",
+)
+```
+
+| Field | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `exchange_id` | `str` | required | CCXT exchange id |
+| `market_type` | `CcxtMarketType` | `spot` | Market family the profile serves |
+| `subtype` | `str \| None` | `None` | Product family, such as `linear` |
+| `environment` | `CcxtEnvironment` | `live` | `live`, `sandbox`, or `demo` |
+| `api_key` | `str` | `""` | Optional; public reads work without keys |
+| `api_secret` | `str` | `""` | Must be supplied together with `api_key` |
+| `password` | `str` | `""` | Only for venues that need a key passphrase |
+| `account_mode` | `str \| None` | `None` | Profile constraint when the venue has account modes |
+| `region` | `str \| None` | `None` | Profile constraint when the venue is region scoped |
+| `account_id` | `str \| None` | `None` | Stable store label; a derived value is used when omitted |
+| `enable_rate_limit` | `bool` | `True` | Ask CCXT to pace requests |
+| `timeout_ms` | `float` | `30000` | Request timeout; must be positive |
+| `options` | `Mapping[str, object]` | `{}` | Passed to CCXT; `defaultType` and `defaultSubType` are rejected |
+
+Supplying one half of a key pair, or a password without keys, raises
+`ValueError` at construction. Set the market family with `market_type` and
+`subtype`; do not smuggle `defaultType` through `options`.
+
+Credentials are excluded from `repr`, never logged, and never returned. When
+`account_id` is omitted, the derived label names the venue, market type,
+subtype, environment, and either a short SHA-256 fingerprint of the API key or
+`public`. The key itself is not used as a label.
+
+## Connecting to the engine
+
+There is no CCXT convenience engine. Use the raw adapter with the core
+`Engine`, or `SyncEngine` for blocking code:
+
+```python
+import unified_trading_execution as ute
+from unified_trading_execution.ccxt import CcxtAdapter, CcxtConfig
+
+engine = ute.Engine(
+    adapter=CcxtAdapter(CcxtConfig("kraken", api_key="...", api_secret="...")),
+    state_store=ute.SQLiteStateStore("./ute_data/kraken_spot.db"),
+)
+await engine.connect()
+```
+
+The engine resolves the account label and binds the state store to platform
+`ccxt` plus that account. Reusing one store for a different profile or account
+raises `StateStoreOwnershipError`, so give each profile its own store.
+
+`connect()` constructs the client, selects the environment before any
+authenticated request, and loads markets. A failure after construction closes
+the client and raises `PlatformConnectionError`; no client is retained.
+`disconnect()` closes the client and is safe to call twice. Both operations are
+serialized by an internal lock.
+
+### Environments
+
+`live` reaches real funds. `sandbox` and `demo` switch to a venue provided test
+environment, but not every venue offers one. The adapter checks the client's
+advertised URLs and raises `PlatformConnectionError` when the requested
+environment is unavailable. It never falls back to live.
+
+At the pinned release Kraken advertises no sandbox or demo environment, so a
+Kraken profile cannot be validated through one. Certification for such a venue
+needs either a documented live test with minimal funds or a substitute venue
+that does provide a test environment.
+
+OKX advertises its demo environment through a simulated trading header rather
+than a separate URL. The adapter calls `set_sandbox_mode` for the demo profile
+and does not apply the generic URL check. OKX provides only a demo environment,
+so a `sandbox` profile for OKX is rejected.
+
+## Capability matrix
+
+The capability matrix is the runtime source of truth for what a profile can
+serve. It joins two facts: what the profile has evidence for, and what the
+adapter implementation exposes for the instrument. A feature is enabled only
+when both are true. Nothing is inferred from CCXT `has` flags at call time.
+
+```python
+from unified_trading_execution.types.enums import AssetClass
+from unified_trading_execution.types.instrument import Instrument
+from unified_trading_execution.ccxt import (
+    ProfileCapability,
+    capability_matrix_rows,
+)
+
+# adapter: an existing CcxtAdapter instance
+btc = Instrument(
+    symbol="BTC",
+    quote_currency="USD",
+    asset_class=AssetClass.SPOT,
+    platform_symbol="BTC/USD",
+)
+
+matrix = adapter.capability_matrix(btc)
+matrix.enabled                 # every capability served right now
+matrix.denied                  # every capability not served
+matrix.supports(ProfileCapability.ORDER_TYPES)
+matrix.certifies(ProfileCapability.PROTECTION)
+
+for row in capability_matrix_rows([matrix]):
+    print(row)
+```
+
+A denied or stale profile enables nothing even when its evidence set is
+populated. The same rows feed documentation tables, so the documented answer and
+the runtime answer cannot drift apart.
+
+### First slice capability answer
+
+| Capability | Kraken spot today |
+| --- | --- |
+| Order types | `MARKET`, `LIMIT`, `STOP`, `STOP_LIMIT` |
+| Client order ID | Round trips through `cl_ord_id` |
+| Position identity | Not applicable: spot has no position legs |
+| Reconciliation | Balances, open orders, and fills |
+| Market data | Ticker and candles |
+| Position protection | Explicitly unsupported |
+| Native trailing | Explicitly unsupported |
+| Synthetic trailing | Unavailable: it needs position protection |
+| Private streams | Not certified for this profile |
+
+### OKX linear swap demo capability answer
+
+| Capability | OKX linear swaps today |
+| --- | --- |
+| Order types | `MARKET`, `LIMIT`, `STOP`, `STOP_LIMIT` |
+| Client order ID | Round trips through `clOrdId` and `algoClOrdId` |
+| Position identity | One entry per venue leg, net mode only |
+| Reconciliation | Balances, open orders, fills, and trigger joins |
+| Market data | Ticker with mark, and candles |
+| Position protection | Certified: owned `conditional` and `oco` algo orders, net mode only |
+| Native trailing | Explicitly unsupported |
+| Synthetic trailing | Certified through the owned protection |
+| Private streams | Certified; reported only while the supervisor runs |
+
+OKX linear swaps in a net account implement position protection with owned
+algorithm orders: `conditional` for one side and `oco` for both, sized with
+`closeFraction="1"` so a trigger closes the whole net position. Set, get, and
+clear are available, an unmentioned side keeps its price and trigger type, and
+only market execution on trigger is accepted. Every remaining trigger is checked
+against a fresh quote before the current protection is cancelled, so a stop on
+the wrong side of the market is refused while the position keeps its orders
+instead of being left unprotected. The trigger basis may be `last` or `mark`.
+The recorded `--protection` demo run certifies `PROTECTION` for the shipped
+profile.
+
+Synthetic trailing runs on top of that protection with no OKX specific adapter
+code. Core auto routing sends a trailing request to synthetic mode because the
+profile has no native position scoped trail, writes the stop through the owned
+protection, and keeps a static take profit through the merge. A ratchet rewrites
+the stop and re-places the pair as an `oco`, so the take profit is preserved.
+Because `closeFraction="1"` closes the whole net leg, a partial reduction leaves
+the stop valid without resizing. Native `move_order_stop` stays unsupported
+because its lifecycle is not proven. The recorded `--trailing` demo run
+certifies `TRAILING`, and the matrix reports it because the profile now certifies
+both protection and trailing.
+
+Every other reviewed profile has no proven set, get, and clear behavior: calls
+to the protection methods raise `NotImplementedError` instead of reporting a
+false absence. Native position scoped trailing is unsupported for every reviewed
+profile, and synthetic trailing is reported only after protection is certified.
+On spot, `fetch_positions()` returns an empty list without a venue call, because
+spot holdings carry no entry price or position lifetime and reconcile as
+balances.
+
+## Read only probe
+
+The probe answers "what can this account see right now?" using only read
+endpoints. It never places, modifies, or cancels an order, and it never writes to
+the state store.
+
+```python
+from unified_trading_execution.ccxt import probe_ccxt
+
+report = await probe_ccxt(adapter, instruments=[btc])
+for row in report.as_rows():
+    print(row["check"], row["status"], row["detail"])
+```
+
+Each check reports one of four statuses:
+
+| Status | Meaning |
+| --- | --- |
+| `available` | The read returned evidence |
+| `unavailable` | The read ran but returned no usable evidence |
+| `not_applicable` | The check does not apply to this market family |
+| `not_tested` | No safe read exists, so no claim is made |
+
+The probe reports `client_order_id` as available only when a readable record
+already echoes a client order ID. It never places an order to manufacture that
+evidence. Errors are reported by exception type with a truncated venue message;
+the message is collapsed to one line and capped at 200 characters because venue
+messages can echo request parameters. Output is deterministic against the same
+inputs.
+
+The adapter must be connected before you call the probe; otherwise it raises
+`UteError`.
+
+## Orders
+
+Orders go through the engine's risk chain; do not call `adapter.place_order`
+directly.
+
+### Kraken spot order types and time in force
+
+| Unified order type | CCXT payload | Allowed time in force |
+| --- | --- | --- |
+| `MARKET` | `market` | `GTC` |
+| `LIMIT` | `limit` with `price` | `GTC`, `IOC` |
+| `STOP` | `market` with `stopLossPrice` | `GTC` |
+| `STOP_LIMIT` | `limit` with `price` and `stopLossPrice` | `GTC`, `IOC` |
+
+`stopLossPrice` is CCXT's conditional order namespace; Kraken maps it to
+`stop-loss` and `stop-loss-limit` order types. `DAY` and `FOK` are rejected with
+`UnsupportedOrderTypeError`.
+
+### OKX linear swap order types and time in force
+
+| Unified order type | CCXT payload | Parameters | Allowed time in force |
+| --- | --- | --- | --- |
+| `MARKET` | `market` | `clientOrderId` | `GTC` |
+| `LIMIT` | `limit` with `price` | `clientOrderId`, `timeInForce` for non `GTC` | `GTC`, `IOC`, `FOK` |
+| `STOP` | `market` | `algoClOrdId`, `triggerPrice` | `GTC` |
+| `STOP_LIMIT` | `limit` with `price` | `algoClOrdId`, `triggerPrice` | `GTC` |
+
+`reduce_only` is forwarded as `reduceOnly`. Trigger orders route through the
+algo endpoint, where time in force is ignored, so only `GTC` is accepted for
+them. OKX reports instruments by contract value; only instruments with an
+integer `ctVal` are representable, because the UTE multiplier is an integer. A
+fractional contract size is skipped and logged.
+
+### Rejected order features
+
+The Kraken spot profile rejects these rather than approximating them:
+
+- `reduce_only` orders.
+- `position_id` targeting.
+- Order level `take_profit` or `stop_loss` attachments.
+
+The OKX linear swap profile rejects:
+
+- `position_id` targeting: the profile is net account mode only.
+- Order level `take_profit` or `stop_loss` attachments, which OKX models as
+  separate algo orders.
+- Any time in force outside the table above.
+
+Each raises `UnsupportedOrderTypeError` before any venue call. A rejected OKX
+submission that the venue returns as an order object with a non zero `sCode`
+raises `InvalidOrderError` with the venue message.
+
+### Client order IDs
+
+Kraken accepts a dashed or plain UUID verbatim, or free text of at most 18
+characters using letters, digits, `.`, `_`, `:`, and `-`. The adapter lowercases
+UUIDs so the same core ID resolves to the same venue ID before and after a
+restart. Any other ID raises `InvalidOrderError`.
+
+OKX caps `clOrdId` and `algoClOrdId` at 32 alphanumeric characters, so the
+adapter sends the core dashed UUID without its dashes. Regular orders use
+`clOrdId`; trigger orders use `algoClOrdId`. A venue echo is rewritten back to
+the dashed UUID. Free text is rejected rather than truncated.
+
+### Modify and cancel
+
+`modify_order` amends a resting, unfilled limit order on Kraken spot. Only price
+and quantity changes are accepted; stop price and attached take profit or stop
+loss are rejected. The current order is fetched first and must still be open and
+unfilled, so a fill race cannot turn an amendment into a different order. No OKX
+profile certifies amendment, so an OKX modification is rejected before any venue
+call.
+
+`cancel_order` cancels by client order ID and re-queries the order so the result
+carries the venue's own fill values. Kraken cancels through its `cl_ord_id`
+field. OKX needs the market symbol and whether the order is a trigger order,
+which the adapter remembers from submission or reads from the listing.
+
+### Submission recovery
+
+`recover_order` resolves an outstanding submission through the venue's own
+lookups. A known platform id is queried directly. Otherwise the order is sought
+by client order ID among open orders, then recent closed orders. The adapter
+reports an authoritative absence only when both lookups complete without a
+match. If a resolved venue id echoes a different client order ID, the outcome is
+indeterminate rather than absent.
+
+OKX keeps regular order history for seven days. An OKX lookup tries the order by
+client id using the remembered symbol and trigger flag, then scans open, closed,
+and canceled listings for both order kinds. A submission older than the seven day
+window resolves as indeterminate, not absent. Any lookup failure raises, so an
+incomplete search is never reported as absence.
+
+`fetch_platform_order_snapshot` returns a snapshot only when the echoed client
+order ID proves the entry belongs to this submission. Core uses it after an
+indeterminate resolution, and an unresolved submission halts new exposure
+through the core halt machine.
+
+## Account state and reconciliation
+
+```python
+positions = await engine.fetch_positions()      # [] for spot
+balances = await engine.fetch_balances()
+orders = await engine.fetch_open_orders()
+fills = await engine.fetch_fills()
+```
+
+- **Positions** are one entry per venue leg on derivatives. A spot profile
+  returns an empty list without a venue call. An OKX position read asks for the
+  swap instrument family explicitly, which the venue requires.
+- **Balances** are keyed by currency.
+- **Open orders** are keyed by client order ID where the venue echoes it. An
+  order with no client order ID is keyed under a namespaced venue id so core's
+  orphan policy sees it instead of losing it. A protection order this profile
+  cannot represent is skipped and logged. OKX open orders combine the regular
+  and trigger listings and page with the venue `after` order id cursor; a page
+  that makes no progress raises instead of returning a partial listing.
+- **Fills** are grouped by the client order ID they join to. Kraken trades carry
+  the venue order id but not the client order ID, so fills join through open and
+  closed order snapshots from the same pass. OKX fires a trigger into a child
+  order, so its fills join through the child's `linkedAlgoOrd` and the algo id
+  listing. Unjoined trades keep a namespaced venue key and still reconcile by
+  `platform_fill_id`.
+
+Reads page through the venue with a bounded page budget. A malformed entry is
+skipped and logged rather than aborting the whole snapshot.
+
+## Market data
+
+```python
+from unified_trading_execution.trailing.types import CandleTimeframe
+
+ticker = await engine.adapter.fetch_ticker(btc)
+candles = await engine.adapter.fetch_candles(btc, CandleTimeframe.M1, limit=100)
+```
+
+Tickers expose last, bid, and ask for every market type and also mark for
+derivatives. Candle timeframes are the intersection of the core set and what the
+venue advertises after markets load. A disconnected adapter advertises nothing.
+Candle reads return closed bars only, oldest first; one extra bar is requested
+so dropping the forming bar still leaves the requested count. Fewer bars than
+requested is allowed and is never padded with invented data.
+
+## Private streams
+
+Private streams are implemented behind evidence, not assumed. A profile turns
+them on only when it certifies `STREAMS`; the adapter then builds the client
+from `ccxt.pro` instead of `ccxt.async_support`. A profile without that evidence
+stays on the REST client and reports stream methods as unavailable. OKX linear
+swaps in the demo environment certify `STREAMS` after the recorded demo run, so
+that profile builds `ccxt.pro`; other shipped profiles stay on the REST client.
+The OKX demo conformance harness validates the supervisor with `--streams`, the
+position protection contract with `--protection`, and synthetic trailing with
+`--trailing`.
+
+The supervisor runs one task per channel the pinned class exposes:
+
+| Channel | Watch | Event |
+| --- | --- | --- |
+| Orders | `watch_orders` | `OrderStatusEvent` per accepted order state |
+| Fills | `watch_my_trades` | `FillEvent` per accepted execution |
+| Balance | `watch_balance` | `BalanceUpdateEvent` per named currency |
+| Positions | `watch_positions` (derivatives only) | `PositionUpdateEvent` per leg |
+
+Orders and fills are the minimum; without both watch methods no supervisor
+starts and the capability matrix keeps streams denied. Stream translations reuse
+the REST path, so a live update and a snapshot cannot disagree about a field. For
+a venue such as OKX the translation also carries the venue exchange id, so a
+streamed order rejoins the same dashed client order id and raw status as a REST
+read.
+
+Updates are deduplicated per identity. A record older than the last applied one
+for the same order, position leg, or currency is stale and dropped; an exact
+duplicate at the same venue timestamp is dropped; a changed snapshot at an equal
+timestamp is accepted, because venues report millisecond collisions. Fills
+dedupe by venue execution id, so the same execution is never published twice.
+
+A partial balance snapshot publishes only the currencies it names. It is never
+read as evidence that an unnamed currency went to zero; reconciliation owns
+that judgement. A streamed position without a venue position id is rejected,
+because symbol and side alone do not identify a position lifetime.
+
+A failed channel retries with capped backoff and never stops the other channels.
+The first failure announces the stream as disconnected; once every channel has
+delivered again the adapter runs a REST gap repair (open orders and fills since
+the outage, deduped) and then announces the stream as connected. That
+false to true transition is what asks core to reconcile the gap. There is no
+silent polling fallback: if a profile does not certify streams, it reports them
+as unavailable and stays on REST reads.
+
+## Rate limits
+
+CCXT keeps its own weighted limiter per client. The adapter reports what it can
+honestly say about its own share of the venue budget, with three provenance
+tiers:
+
+| Provenance | Meaning |
+| --- | --- |
+| `observed` | The venue reported remaining requests, a reset window, or a retry delay |
+| `estimated` | Derived from CCXT's pacing; one request per pacing interval |
+| `opaque` | The client has no pacing information; one slot per second is still reported |
+
+CCXT's limiter only sees this client. Several clients on one account, or several
+processes behind one IP, share venue limits the tracker cannot observe. Keep
+their combined rate below the certified budget.
+
+## Numeric fidelity
+
+Amounts, prices, and stop prices are formatted by the connected client's own
+precision helpers and sent to the venue as strings. Responses are parsed through
+a string based `Decimal` path. No float is stringified on the way to the venue
+and no float is introduced from a venue response.
+
+## Errors
+
+CCXT exceptions are translated into the core hierarchy before they cross the
+adapter boundary:
+
+| CCXT error | Core error |
+| --- | --- |
+| `OrderNotFound` | `OrderNotFoundError` |
+| `DuplicateOrderId` | `DuplicateOrderIdError` |
+| `InsufficientFunds` | `InsufficientBalanceError` |
+| `BadSymbol` | `InvalidSymbolError` |
+| `MarketClosed` | `MarketClosedError` |
+| `InvalidOrder` | `InvalidOrderError` |
+| `RateLimitExceeded`, `DDoSProtection` | `RateLimitError` |
+| `NetworkError` | `PlatformConnectionError` |
+| `NotSupported` on an order mutation | `UnsupportedOrderTypeError` |
+| Any other `BaseError` | `PlatformError` |
+
+Unknown vendor exceptions become `PlatformError` with a small sanitized context
+dictionary. The raw exception object is not retained; only the class name and a
+truncated message cross the boundary.
+
+## Limitations
+
+- No shipped profile is enabled for live funds. Kraken spot is a `candidate`.
+  OKX linear swaps are usable only in the demo environment and only in net
+  account mode, and are certified after the recorded demo runs.
+- Position protection is certified for OKX linear swaps in a net account by the
+  recorded demo run. Every other reviewed profile is unsupported.
+- Native position scoped trailing is unsupported. Synthetic trailing is
+  certified over the OKX owned protection, and the matrix reports it because the
+  profile certifies both protection and trailing.
+- Private streams run only for a profile that certifies `STREAMS`. OKX linear
+  swaps in the demo environment certify it; other shipped profiles do not.
+  Streams never downgrade silently to polling.
+- Symbol resolution is exact. Unknown, inactive, and ambiguous markets are
+  rejected; the adapter does not guess a market from a similar name.
+- Only Kraken spot and OKX linear swap order mapping is reviewed. Any other
+  exchange or market family is rejected until its own mapping is documented and
+  tested.
+- An OKX instrument whose contract value is fractional cannot be represented and
+  is skipped. This excludes many BTC and ETH contracts at the pinned release.
+- `oanda` and `polymarket` are excluded from CCXT use, and tuples already served
+  by a native adapter are rejected.
+
+## Upgrades and re-certification
+
+The `ccxt` extra pins an exact release. Treat a bump as a new certification
+input, not a routine dependency update:
+
+1. Read the CCXT changelog for the affected exchange classes.
+2. Re-run the unit and contract suites against the new pin.
+3. Re-validate any profile whose venue behavior changed.
+4. Mark a profile `stale` when a relevant CCXT or venue API change invalidates
+   its evidence, then re-review it before promoting it again.
+5. Update the version pin and the release notes together.
+
+## Testing the adapter package
+
+The adapter source lives in the core distribution. The test harness
+`packages/adapter-ccxt` holds the tests and installs the pinned release:
+
+```bash
+pip install -e packages/core
+pip install -e packages/adapter-ccxt
+pytest packages/adapter-ccxt/tests
+```
+
+The suite covers profile selection, capability reporting, order translation,
+recovery, reconciliation, market data, rate limits, the read only probe, private
+stream translation and supervision, the owned position protection contract,
+synthetic trailing over that protection, and the explicit unsupported native
+trailing contract. It uses deterministic fakes for
+the vendor client; no live account is used.

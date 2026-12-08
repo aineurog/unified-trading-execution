@@ -164,6 +164,9 @@ class TestAdapterZeroImplementation:
                 "trailing_capability",
                 "market_data_capability",
                 "resolve_account_id",
+                "recover_order",
+                "fetch_platform_order_snapshot",
+                "cancel_order_with_context",
             }
         )
         concrete = []

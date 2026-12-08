@@ -1,0 +1,565 @@
+"""Owned protective orders for linear swap positions.
+
+OKX exposes no position TP/SL endpoint at the pinned release. Protection is
+expressed as algorithm orders on the venue: ``conditional`` for one side and
+``oco`` for both, with ``closeFraction="1"`` so a trigger closes the whole net
+position. The venue accepts ``closeFraction`` only for reduce only futures or
+swap orders in net mode, and only for stop market orders, so this module
+supports market execution on trigger and rejects limit triggers.
+
+Bitget Classic expresses protection as ``pos_profit``/``pos_loss`` TPSL plan
+orders. UTA uses one full-position ``tpsl`` strategy order. Both paths use
+market execution on trigger and identifiers owned by the protected position.
+
+Every identifier is derived from the position and its side, which lets a read
+or clear after a restart find the adapter's own orders without local state. A
+protective order is not a user order and never enters the order mirror.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Mapping
+from dataclasses import dataclass
+from decimal import Decimal
+
+from unified_trading_execution.ccxt.numeric import as_decimal
+from unified_trading_execution.ccxt.orders import entry_client_order_id
+from unified_trading_execution.errors import PlatformError
+from unified_trading_execution.trailing.types import TrailingBasis
+from unified_trading_execution.types.order import TpSlAttachment
+
+_PROTECTION_ID_PREFIX = "ute"
+_POSITION_HASH_CHARS = 16
+_CONTENT_HASH_CHARS = 8
+_MARKET_ORDER_PRICES = frozenset({"", "-1"})
+_BASIS_TYPES: dict[TrailingBasis, str] = {
+    TrailingBasis.LAST: "last",
+    TrailingBasis.MARK: "mark",
+}
+_TYPE_BASES: dict[str, TrailingBasis] = {value: key for key, value in _BASIS_TYPES.items()}
+_OKX_CLOSE_FRACTION = "1"
+_ORDER_TYPE_OCO = "oco"
+_ORDER_TYPE_CONDITIONAL = "conditional"
+
+
+@dataclass(frozen=True, slots=True)
+class OkxProtectionOrder:
+    """The arguments of one protective ``create_order`` call."""
+
+    symbol: str
+    order_type: str
+    side: str
+    amount: str
+    params: dict[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedProtection:
+    """The protection sides read back from owned protective orders."""
+
+    take_profit: TpSlAttachment | None
+    stop_loss: TpSlAttachment | None
+    take_profit_basis: TrailingBasis | None
+    stop_loss_basis: TrailingBasis | None
+
+
+def _protection_prefix(position_id: str) -> str:
+    if not position_id or not position_id.strip():
+        raise ValueError("position_id must be a non empty string")
+    digest = hashlib.sha256(position_id.encode("utf-8")).hexdigest()
+    return f"{_PROTECTION_ID_PREFIX}{digest[:_POSITION_HASH_CHARS]}"
+
+
+def okx_protection_prefix(position_id: str) -> str:
+    """Return the identifier prefix that marks orders owned for one position."""
+    return _protection_prefix(position_id)
+
+
+def okx_protection_client_order_id(
+    position_id: str,
+    *,
+    take_profit_price: str | None = None,
+    stop_loss_price: str | None = None,
+    take_profit_type: str | None = None,
+    stop_loss_type: str | None = None,
+) -> str:
+    """Return the ``algoClOrdId`` for one protective order.
+
+    The id nests the position prefix, a side mask, and a short hash of the
+    trigger content, so a replacement at a different price gets a different id
+    and an unchanged request stays idempotent. It stays under the 32 character
+    OKX cap and uses only alphanumeric characters.
+    """
+    prefix = _protection_prefix(position_id)
+    if take_profit_price is None and stop_loss_price is None:
+        raise ValueError("at least one protective side is required")
+    if take_profit_price is not None and stop_loss_price is not None:
+        mask = "o"
+    elif take_profit_price is not None:
+        mask = "t"
+    else:
+        mask = "s"
+    content = "|".join(
+        (
+            f"tp={take_profit_price or ''}",
+            f"tpType={take_profit_type or ''}",
+            f"sl={stop_loss_price or ''}",
+            f"slType={stop_loss_type or ''}",
+        )
+    )
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    return f"{prefix}{mask}{digest[:_CONTENT_HASH_CHARS]}"
+
+
+def build_okx_protection_order(
+    *,
+    position_id: str,
+    symbol: str,
+    quantity: Decimal,
+    amount: str,
+    take_profit_price: str | None,
+    stop_loss_price: str | None,
+    take_profit_basis: TrailingBasis | None = None,
+    stop_loss_basis: TrailingBasis | None = None,
+    margin_mode: str | None = None,
+) -> OkxProtectionOrder:
+    """Translate one protective request for the OKX algo endpoint.
+
+    ``take_profit_price`` and ``stop_loss_price`` are already formatted by the
+    connected client. ``quantity`` is the signed position quantity, which sets
+    the protective side to the opposite direction. The order type is ``oco``
+    when both sides are present and ``conditional`` for one side.
+    """
+    if take_profit_price is None and stop_loss_price is None:
+        raise ValueError("at least one of take profit or stop loss is required")
+    if quantity == 0:
+        raise ValueError("a protective order needs a non zero position quantity")
+
+    take_profit_type = basis_type(take_profit_basis) if take_profit_price else None
+    stop_loss_type = basis_type(stop_loss_basis) if stop_loss_price else None
+    client_order_id = okx_protection_client_order_id(
+        position_id,
+        take_profit_price=take_profit_price,
+        stop_loss_price=stop_loss_price,
+        take_profit_type=take_profit_type,
+        stop_loss_type=stop_loss_type,
+    )
+
+    params: dict[str, object] = {
+        "algoClOrdId": client_order_id,
+        "closeFraction": _OKX_CLOSE_FRACTION,
+        "reduceOnly": True,
+    }
+    if margin_mode is not None:
+        params["marginMode"] = margin_mode
+    if take_profit_price is not None:
+        params["takeProfitPrice"] = take_profit_price
+        if take_profit_type is not None:
+            params["tpTriggerPxType"] = take_profit_type
+    if stop_loss_price is not None:
+        params["stopLossPrice"] = stop_loss_price
+        if stop_loss_type is not None:
+            params["slTriggerPxType"] = stop_loss_type
+
+    return OkxProtectionOrder(
+        symbol=symbol,
+        order_type=(
+            _ORDER_TYPE_OCO if take_profit_price and stop_loss_price else _ORDER_TYPE_CONDITIONAL
+        ),
+        side="sell" if quantity > 0 else "buy",
+        amount=amount,
+        params=params,
+    )
+
+
+def basis_type(basis: TrailingBasis | None) -> str | None:
+    """Return the OKX trigger price type for a basis, or ``None`` to omit it."""
+    if basis is None:
+        return None
+    return _BASIS_TYPES.get(basis)
+
+
+def parse_okx_protection_entry(entry: Mapping[str, object]) -> ParsedProtection:
+    """Read the protection sides from one owned OKX algo order.
+
+    A limit trigger is rejected rather than approximated, because the adapter
+    only places market on trigger orders and a limit would behave differently.
+    """
+    info = entry.get("info")
+    if not isinstance(info, Mapping):
+        raise PlatformError("OKX protective order is missing its raw payload")
+
+    take_profit = _attachment(info, trigger_key="tpTriggerPx", order_key="tpOrdPx")
+    stop_loss = _attachment(info, trigger_key="slTriggerPx", order_key="slOrdPx")
+    return ParsedProtection(
+        take_profit=take_profit,
+        stop_loss=stop_loss,
+        take_profit_basis=_basis(info.get("tpTriggerPxType")) if take_profit else None,
+        stop_loss_basis=_basis(info.get("slTriggerPxType")) if stop_loss else None,
+    )
+
+
+def is_okx_protection_entry(entry: Mapping[str, object], *, position_id: str) -> bool:
+    """Whether *entry* is one of the adapter's orders for *position_id*."""
+    candidate = entry_client_order_id(entry, exchange_id="okx")
+    if not isinstance(candidate, str):
+        return False
+    return candidate.startswith(_protection_prefix(position_id))
+
+
+def _attachment(
+    info: Mapping[str, object],
+    *,
+    trigger_key: str,
+    order_key: str,
+) -> TpSlAttachment | None:
+    raw_trigger = info.get(trigger_key)
+    if raw_trigger is None or raw_trigger == "":
+        return None
+    trigger = _positive_decimal(raw_trigger, trigger_key)
+    raw_order = info.get(order_key)
+    if raw_order is not None and raw_order not in ("", "-1"):
+        raise PlatformError(
+            f"OKX protective order uses a limit execution price in {order_key}; "
+            "only market on trigger is supported"
+        )
+    return TpSlAttachment(trigger_price=trigger)
+
+
+def _positive_decimal(value: object, field: str) -> Decimal:
+    try:
+        parsed = as_decimal(value, field=field)
+    except ValueError as exc:
+        raise PlatformError(f"protective order has an invalid {field}: {value!r}") from exc
+    if parsed <= 0:
+        raise PlatformError(f"protective order has a non positive {field}: {parsed}")
+    return parsed
+
+
+def _basis(value: object) -> TrailingBasis | None:
+    if not isinstance(value, str):
+        return None
+    return _TYPE_BASES.get(value.strip().lower())
+
+
+# ---------------------------------------------------------------------------
+# Bitget position TPSL plan orders
+# ---------------------------------------------------------------------------
+
+_BITGET_PROFIT_PLAN = "pos_profit"
+_BITGET_LOSS_PLAN = "pos_loss"
+_BITGET_TPSL_PLAN_TYPES = frozenset({_BITGET_PROFIT_PLAN, _BITGET_LOSS_PLAN})
+_BITGET_TRIGGER_TYPES: dict[TrailingBasis, str] = {
+    TrailingBasis.LAST: "fill_price",
+    TrailingBasis.MARK: "mark_price",
+}
+_BITGET_TYPE_BASES: dict[str, TrailingBasis] = {
+    value: key for key, value in _BITGET_TRIGGER_TYPES.items()
+}
+_BITGET_UTA_TRIGGER_TYPES: dict[TrailingBasis, str] = {
+    TrailingBasis.LAST: "market",
+    TrailingBasis.MARK: "mark",
+}
+_BITGET_UTA_TYPE_BASES: dict[str, TrailingBasis] = {
+    value: key for key, value in _BITGET_UTA_TRIGGER_TYPES.items()
+}
+
+
+def bitget_protection_client_order_ids(
+    position_id: str,
+    *,
+    take_profit_price: str | None = None,
+    stop_loss_price: str | None = None,
+    take_profit_type: str | None = None,
+    stop_loss_type: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Return the ``stopSurplusClientOid``/``stopLossClientOid`` for one position.
+
+    Each side gets its own deterministic id carrying the position prefix, a
+    side mask, and a hash of that side's trigger content, so an unchanged
+    request stays idempotent and a reprice gets fresh ids. Both stay under
+    the 32 character ``clientOid`` cap.
+    """
+    prefix = _protection_prefix(position_id)
+    take_profit_id = stop_loss_id = None
+    if take_profit_price is not None:
+        content = f"tp={take_profit_price}|tpType={take_profit_type or ''}"
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        take_profit_id = f"{prefix}t{digest[:_CONTENT_HASH_CHARS]}"
+    if stop_loss_price is not None:
+        content = f"sl={stop_loss_price}|slType={stop_loss_type or ''}"
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        stop_loss_id = f"{prefix}s{digest[:_CONTENT_HASH_CHARS]}"
+    if take_profit_id is None and stop_loss_id is None:
+        raise ValueError("at least one protective side is required")
+    return take_profit_id, stop_loss_id
+
+
+def bitget_uta_protection_client_order_id(
+    position_id: str,
+    *,
+    take_profit_price: str | None = None,
+    stop_loss_price: str | None = None,
+    take_profit_type: str | None = None,
+    stop_loss_type: str | None = None,
+) -> str:
+    """Return the client id for one UTA full-position TPSL strategy order."""
+    prefix = _protection_prefix(position_id)
+    content = "|".join(
+        (
+            f"tp={take_profit_price or ''}",
+            f"tpType={take_profit_type or ''}",
+            f"sl={stop_loss_price or ''}",
+            f"slType={stop_loss_type or ''}",
+        )
+    )
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    return f"{prefix}u{digest[:_CONTENT_HASH_CHARS]}"
+
+
+def _bitget_hold_side(quantity: Decimal, *, hedged: bool) -> str:
+    """Return the Bitget ``holdSide`` naming the protected position side."""
+    if hedged:
+        return "long" if quantity > 0 else "short"
+    return "buy" if quantity > 0 else "sell"
+
+
+def _bitget_trigger_type(basis: TrailingBasis | None) -> str | None:
+    if basis is None:
+        return None
+    return _BITGET_TRIGGER_TYPES.get(basis)
+
+
+def build_bitget_position_tpsl_request(
+    *,
+    position_id: str,
+    venue_symbol: str,
+    product_type: str,
+    margin_coin: str,
+    quantity: Decimal,
+    hedged: bool,
+    take_profit_price: str | None,
+    stop_loss_price: str | None,
+    take_profit_basis: TrailingBasis | None = None,
+    stop_loss_basis: TrailingBasis | None = None,
+) -> dict[str, object]:
+    """Build the ``place-pos-tpsl`` body for one position's protection.
+
+    ``venue_symbol`` is the venue market id (``DOGEUSDT``), ``product_type``
+    and ``margin_coin`` the Bitget product fields. Sizes and execute prices
+    stay empty so each side protects the whole position at market on
+    trigger; ``quantity`` only fixes the protected side through
+    ``holdSide``.
+    """
+    if take_profit_price is None and stop_loss_price is None:
+        raise ValueError("at least one of take profit or stop loss is required")
+    if quantity == 0:
+        raise ValueError("a protective order needs a non zero position quantity")
+
+    take_profit_type = _bitget_trigger_type(take_profit_basis) if take_profit_price else None
+    stop_loss_type = _bitget_trigger_type(stop_loss_basis) if stop_loss_price else None
+    take_profit_id, stop_loss_id = bitget_protection_client_order_ids(
+        position_id,
+        take_profit_price=take_profit_price,
+        stop_loss_price=stop_loss_price,
+        take_profit_type=take_profit_type,
+        stop_loss_type=stop_loss_type,
+    )
+
+    request: dict[str, object] = {
+        "marginCoin": margin_coin,
+        "productType": product_type,
+        "symbol": venue_symbol,
+        "holdSide": _bitget_hold_side(quantity, hedged=hedged),
+    }
+    if take_profit_price is not None:
+        request["stopSurplusTriggerPrice"] = take_profit_price
+        request["stopSurplusClientOid"] = take_profit_id
+        if take_profit_type is not None:
+            request["stopSurplusTriggerType"] = take_profit_type
+    if stop_loss_price is not None:
+        request["stopLossTriggerPrice"] = stop_loss_price
+        request["stopLossClientOid"] = stop_loss_id
+        if stop_loss_type is not None:
+            request["stopLossTriggerType"] = stop_loss_type
+    return request
+
+
+def build_bitget_uta_position_tpsl_request(
+    *,
+    position_id: str,
+    venue_symbol: str,
+    product_type: str,
+    quantity: Decimal,
+    hedged: bool,
+    margin_mode: str | None = None,
+    take_profit_price: str | None,
+    stop_loss_price: str | None,
+    take_profit_basis: TrailingBasis | None = None,
+    stop_loss_basis: TrailingBasis | None = None,
+) -> dict[str, object]:
+    """Build a full-position TPSL request for Bitget UTA strategy trading."""
+    if take_profit_price is None and stop_loss_price is None:
+        raise ValueError("at least one of take profit or stop loss is required")
+    if quantity == 0:
+        raise ValueError("a protective order needs a non zero position quantity")
+
+    take_profit_type = (
+        _bitget_uta_trigger_type(take_profit_basis) if take_profit_price is not None else None
+    )
+    stop_loss_type = (
+        _bitget_uta_trigger_type(stop_loss_basis) if stop_loss_price is not None else None
+    )
+    request: dict[str, object] = {
+        "category": product_type,
+        "symbol": venue_symbol,
+        "type": "tpsl",
+        "tpslMode": "full",
+        "side": "sell" if quantity > 0 else "buy",
+        "clientOid": bitget_uta_protection_client_order_id(
+            position_id,
+            take_profit_price=take_profit_price,
+            stop_loss_price=stop_loss_price,
+            take_profit_type=take_profit_type,
+            stop_loss_type=stop_loss_type,
+        ),
+    }
+    request["posSide"] = "long" if quantity > 0 else "short"
+    if not hedged:
+        request["reduceOnly"] = "yes"
+    if margin_mode is not None:
+        request["marginMode"] = margin_mode
+    if take_profit_price is not None:
+        request.update(
+            {
+                "takeProfit": take_profit_price,
+                "tpOrderType": "market",
+            }
+        )
+        if take_profit_type is not None:
+            request["tpTriggerBy"] = take_profit_type
+    if stop_loss_price is not None:
+        request.update(
+            {
+                "stopLoss": stop_loss_price,
+                "slOrderType": "market",
+            }
+        )
+        if stop_loss_type is not None:
+            request["slTriggerBy"] = stop_loss_type
+    return request
+
+
+def parse_bitget_protection_entry(entry: Mapping[str, object]) -> ParsedProtection:
+    """Read protection from a Bitget Classic TPSL plan or UTA strategy order.
+
+    Classic protection is limited to ``pos_profit``/``pos_loss`` whole-position
+    plans. A limit execute price is rejected; only market execution on trigger
+    is placed.
+    """
+    info = entry.get("info")
+    if not isinstance(info, Mapping):
+        raise PlatformError("Bitget protective order is missing its raw payload")
+
+    if info.get("type") == "tpsl":
+        take_profit = _bitget_uta_attachment(
+            info,
+            trigger_key="takeProfit",
+            order_type_key="tpOrderType",
+            limit_price_key="tpLimitPrice",
+        )
+        stop_loss = _bitget_uta_attachment(
+            info,
+            trigger_key="stopLoss",
+            order_type_key="slOrderType",
+            limit_price_key="slLimitPrice",
+        )
+        return ParsedProtection(
+            take_profit=take_profit,
+            stop_loss=stop_loss,
+            take_profit_basis=_bitget_uta_basis(info.get("tpTriggerBy")) if take_profit else None,
+            stop_loss_basis=_bitget_uta_basis(info.get("slTriggerBy")) if stop_loss else None,
+        )
+
+    plan_type = info.get("planType")
+    trigger = _positive_decimal(info.get("triggerPrice"), "triggerPrice")
+    raw_execute = info.get("executePrice")
+    if raw_execute not in (None, "", "0", "-1", 0):
+        raise PlatformError(
+            "Bitget protective order uses a limit execution price; "
+            "only market on trigger is supported"
+        )
+    basis = _bitget_basis(info.get("triggerType"))
+    attachment = TpSlAttachment(trigger_price=trigger)
+    if plan_type == _BITGET_PROFIT_PLAN:
+        return ParsedProtection(
+            take_profit=attachment,
+            stop_loss=None,
+            take_profit_basis=basis,
+            stop_loss_basis=None,
+        )
+    if plan_type == _BITGET_LOSS_PLAN:
+        return ParsedProtection(
+            take_profit=None,
+            stop_loss=attachment,
+            take_profit_basis=None,
+            stop_loss_basis=basis,
+        )
+    raise PlatformError(f"Bitget protective order has unsupported plan type {plan_type!r}")
+
+
+def is_bitget_protection_entry(entry: Mapping[str, object], *, position_id: str) -> bool:
+    """Whether *entry* is one of the adapter's TPSL orders for *position_id*."""
+    candidate = entry_client_order_id(entry, exchange_id="bitget")
+    if not isinstance(candidate, str):
+        return False
+    return candidate.startswith(_protection_prefix(position_id))
+
+
+def bitget_protection_plan_type(entry: Mapping[str, object]) -> str:
+    """Return the cancel ``planType`` for one owned TPSL plan order."""
+    info = entry.get("info")
+    plan_type = info.get("planType") if isinstance(info, Mapping) else None
+    if plan_type not in _BITGET_TPSL_PLAN_TYPES:
+        raise PlatformError(f"Bitget protective order has unsupported plan type {plan_type!r}")
+    return str(plan_type)
+
+
+def _bitget_basis(value: object) -> TrailingBasis | None:
+    if not isinstance(value, str):
+        return None
+    return _BITGET_TYPE_BASES.get(value.strip().lower())
+
+
+def _bitget_uta_trigger_type(basis: TrailingBasis | None) -> str | None:
+    if basis is None:
+        return None
+    return _BITGET_UTA_TRIGGER_TYPES.get(basis)
+
+
+def _bitget_uta_basis(value: object) -> TrailingBasis | None:
+    if not isinstance(value, str):
+        return None
+    return _BITGET_UTA_TYPE_BASES.get(value.strip().lower())
+
+
+def _bitget_uta_attachment(
+    info: Mapping[str, object],
+    *,
+    trigger_key: str,
+    order_type_key: str,
+    limit_price_key: str,
+) -> TpSlAttachment | None:
+    raw_trigger = info.get(trigger_key)
+    if raw_trigger is None or raw_trigger == "":
+        return None
+    trigger = _positive_decimal(raw_trigger, trigger_key)
+    order_type = info.get(order_type_key)
+    limit_price = info.get(limit_price_key)
+    if order_type not in (None, "", "market") or limit_price not in (None, "", "0", "-1", 0):
+        raise PlatformError(
+            "Bitget UTA protective order uses limit execution; "
+            "only market execution on trigger is supported"
+        )
+    return TpSlAttachment(trigger_price=trigger)

@@ -7,7 +7,11 @@ zero changes to core logic.
 
 from __future__ import annotations
 
-from unified_trading_execution.state.halt import HaltConfig, HaltStateMachine
+from unified_trading_execution.state.halt import (
+    UNRESOLVED_ORDER_SUBMISSION_REASON,
+    HaltConfig,
+    HaltStateMachine,
+)
 from unified_trading_execution.state.reconciliation import ReconciliationResult, reconcile
 from unified_trading_execution.state.store import (
     SQLiteStateStore,
@@ -15,6 +19,7 @@ from unified_trading_execution.state.store import (
 )
 
 __all__ = [
+    "UNRESOLVED_ORDER_SUBMISSION_REASON",
     "HaltConfig",
     "HaltStateMachine",
     "ReconciliationResult",

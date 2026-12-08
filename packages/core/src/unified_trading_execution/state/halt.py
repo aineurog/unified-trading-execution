@@ -17,6 +17,11 @@ from typing import Literal
 from unified_trading_execution.types.enums import HaltClearMode, HaltState
 from unified_trading_execution.types.instrument import Instrument
 
+# Machine-readable halt reason for an order submission whose venue outcome is
+# unproven. Unlike reconciliation halts, this one clears only when the intent
+# itself resolves, never merely because a reconciliation pass is clean.
+UNRESOLVED_ORDER_SUBMISSION_REASON = "unresolved_order_submission"
+
 
 @dataclass
 class HaltConfig:
@@ -67,6 +72,19 @@ class HaltStateMachine:
         if instrument is not None and instrument in self._instrument_halts:
             return True
         return False
+
+    def halt_reason(
+        self,
+        scope: Literal["instrument", "account"],
+        instrument: Instrument | None = None,
+    ) -> str | None:
+        """Return the machine-readable reason of the active halt, if any."""
+        if scope == "account":
+            return self._account_halted.reason if self._account_halted is not None else None
+        if instrument is None:
+            return None
+        entry = self._instrument_halts.get(instrument)
+        return entry.reason if entry is not None else None
 
     def get_halt_state(
         self,

@@ -13,6 +13,7 @@ the occasional platform quirk, not your trading logic.
 | Interactive Brokers | Stocks, options, futures | Supported | `ibkr` | [Interactive Brokers](ibkr.md) |
 | MetaTrader 5 | Forex, CFDs | Supported (Windows) | `metatrader` | [MetaTrader 5](mt5.md) |
 | cTrader | Forex, CFDs | In development | `ctrader` | [cTrader](ctrader.md) |
+| CCXT (breadth tier) | Crypto spot and derivatives across CCXT exchanges | Experimental (Kraken spot candidate, OKX linear swap demo mock tested) | `ccxt` | [CCXT](ccxt.md) |
 
 ## Two ways to start an adapter
 

@@ -57,6 +57,9 @@ bybit = [
     "pybit>=5.0.0",
     "requests>=2.0",
 ]
+ccxt = [
+    "ccxt==4.5.95",
+]
 ctrader = []
 hyperliquid = [
     "hyperliquid-python-sdk==0.24.0",
@@ -73,6 +76,7 @@ all = [
     "python-binance==1.0.37",
     "aiohttp>=3.9,<4.0",
     "pybit>=5.0.0",
+    "ccxt==4.5.95",
     "requests>=2.31,<3.0",
     "hyperliquid-python-sdk==0.24.0",
     "websocket-client>=1.5.1,<2.0",

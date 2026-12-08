@@ -29,7 +29,11 @@ from unified_trading_execution.types.order import (
     FillRecord,
     OrderModification,
     OrderRecord,
+    OrderRecoveryContext,
+    OrderResolution,
+    OrderResolutionKind,
     OrderResult,
+    PlatformOrderSnapshot,
     TpSlAttachment,
     UnifiedOrder,
 )
@@ -52,6 +56,8 @@ __all__ = [
     "NativeTrailingResult",
     "OrderModification",
     "OrderRecord",
+    "OrderRecoveryContext",
+    "OrderResolution",
     "OrderResult",
     "OrderType",
     "Position",
@@ -214,6 +220,49 @@ class Adapter(ABC):
     async def get_order_by_client_id(self, client_order_id: str) -> OrderResult | None:
         """Query order status by client_order_id. Returns None if not found."""
         ...
+
+    async def recover_order(self, context: OrderRecoveryContext) -> OrderResolution:
+        """Resolve one outstanding submission using core provided context.
+
+        Optional — the default preserves the legacy behaviour: it queries
+        :meth:`get_order_by_client_id`, reports a result as found, and treats
+        ``None`` as indeterminate.  Returning indeterminate from this default
+        is deliberate: the legacy contract's ``None`` does not certify that the
+        lookup was complete, and core must never mistake incomplete evidence
+        for authoritative absence.
+
+        Adapters whose venue supports a complete client order ID lookup should
+        override this and return ``ABSENT`` only when the venue confirms the
+        order does not exist.  The adapter must not read StateStore; everything
+        needed is in *context*.
+        """
+        existing = await self.get_order_by_client_id(context.client_order_id)
+        if existing is None:
+            return OrderResolution(
+                kind=OrderResolutionKind.INDETERMINATE,
+                detail="legacy client order ID lookup returned no order",
+            )
+        return OrderResolution(kind=OrderResolutionKind.FOUND, result=existing)
+
+    async def fetch_platform_order_snapshot(
+        self, context: OrderRecoveryContext
+    ) -> PlatformOrderSnapshot | None:
+        """Return a venue order snapshot for one outstanding submission.
+
+        Optional — returns ``None`` by default.  Core calls this as a second
+        lookup when :meth:`recover_order` returns ``INDETERMINATE``.  A ``None``
+        return means "no additional evidence", never "order absent".
+        """
+        return None
+
+    async def cancel_order_with_context(self, context: OrderRecoveryContext) -> OrderResult:
+        """Cancel a recovered order using context when a client ID is not enough.
+
+        Optional — defaults to :meth:`cancel_order` with the intent's client
+        order ID.  Adapters whose cancel path needs the venue order ID or
+        namespace carried on the context override this.
+        """
+        return await self.cancel_order(context.client_order_id)
 
     # ---- Instrument metadata ----
 

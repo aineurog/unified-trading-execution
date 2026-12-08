@@ -44,6 +44,10 @@ class UnsupportedOrderTypeError(UteError):
     """The requested order type is not supported by this adapter."""
 
 
+class UnsupportedProfileError(UteError):
+    """The requested exchange profile is not reviewed or certified for use."""
+
+
 class InvalidOrderError(UteError):
     """The platform rejected an order as invalid.
 
@@ -56,6 +60,16 @@ class InvalidOrderError(UteError):
 
 class DuplicateOrderIdError(UteError):
     """A user-supplied client_order_id collides with an existing order (active or terminal)."""
+
+
+class OrderSubmissionUnresolvedError(UteError):
+    """An order submission's venue outcome could not be determined.
+
+    Raised after an ambiguous submission (typically a timeout) when the
+    recovery lookup can neither find the order nor certify its absence. The
+    affected instrument is halted until the intent resolves; retrying the order
+    blindly is never safe.
+    """
 
 
 # ---- Connection errors ----

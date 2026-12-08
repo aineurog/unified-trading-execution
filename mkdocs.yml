@@ -58,6 +58,7 @@ nav:
       - Interactive Brokers: platforms/ibkr.md
       - MetaTrader 5: platforms/mt5.md
       - cTrader (in development): platforms/ctrader.md
+      - CCXT (breadth tier): platforms/ccxt.md
   - Examples: examples.md
   - API reference:
       - Overview: api/index.md

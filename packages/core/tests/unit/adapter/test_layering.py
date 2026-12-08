@@ -18,7 +18,7 @@ import pytest
 CORE_SRC = Path(__file__).resolve().parent.parent.parent.parent / "src"
 PACKAGE_ROOT = CORE_SRC / "unified_trading_execution"
 COREMOD = "unified_trading_execution"
-ADAPTER_NAMES = ("binance", "bybit", "ctrader", "hyperliquid", "ibkr", "mt5")
+ADAPTER_NAMES = ("binance", "bybit", "ccxt", "ctrader", "hyperliquid", "ibkr", "mt5")
 
 
 def _find_py_files(root: Path) -> list[Path]:

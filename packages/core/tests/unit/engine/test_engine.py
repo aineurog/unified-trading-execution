@@ -21,6 +21,7 @@ from unified_trading_execution.errors import (
     InstrumentHaltedError,
     InvalidSymbolError,
     OrderNotFoundError,
+    OrderSubmissionUnresolvedError,
     RateLimitError,
     ReconciliationError,
     StateStoreOwnershipError,
@@ -37,6 +38,7 @@ from unified_trading_execution.events import (
 )
 from unified_trading_execution.risk import RiskConfig
 from unified_trading_execution.state import (
+    UNRESOLVED_ORDER_SUBMISSION_REASON,
     HaltConfig,
     HaltStateMachine,
     StateStore,
@@ -1808,15 +1810,24 @@ class TestTimeoutIdempotency:
         # ID must be added to known set
         assert "timeout-found" in engine._known_order_ids
 
-    async def test_timeout_without_order_on_platform_propagates(self, engine, mock_adapter):
-        """When place_order times out and the order is NOT on the platform,
-        the timeout propagates to the caller."""
+    async def test_timeout_without_verifiable_outcome_halts(self, engine, mock_adapter):
+        """A timeout whose lookup cannot prove absence halts the instrument:
+        the order is never mistaken for absent and retried blindly."""
         mock_adapter.queue_place_order_response(TimeoutError())
-        # No order on platform
+        # No order on platform — but the legacy lookup cannot certify absence.
         mock_adapter.queue_get_order_response(None)
 
-        with pytest.raises(asyncio.TimeoutError):
+        with pytest.raises(OrderSubmissionUnresolvedError):
             await engine.place_order(_order(client_order_id="timeout-miss"))
+
+        assert engine._halt_machine.is_instrument_halted(_instrument())
+        assert (
+            engine._halt_machine.halt_reason("instrument", _instrument())
+            == UNRESOLVED_ORDER_SUBMISSION_REASON
+        )
+        intent = await engine._store.get_order_submission_intent("timeout-miss")
+        assert intent is not None
+        assert intent.state.value == "UNKNOWN"
 
     async def test_timeout_does_not_consume_rate_limit_budget(self, engine, mock_adapter):
         """A timeout that finds the order on-platform should not decrement budget twice."""

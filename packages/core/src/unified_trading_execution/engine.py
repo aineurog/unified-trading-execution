@@ -34,6 +34,7 @@ from unified_trading_execution.dispatch import (
 )
 from unified_trading_execution.errors import (
     EngineShutdownError,
+    OrderSubmissionUnresolvedError,
     PlatformConnectionError,
     RateLimitError,
     ReconciliationError,
@@ -48,6 +49,7 @@ from unified_trading_execution.events import (
     HaltClearedEvent,
     HaltEnteredEvent,
     HaltEvent,
+    OrderPlacedEvent,
     OrderStatusEvent,
     PositionUpdateEvent,
     ReconciliationCompleteEvent,
@@ -56,6 +58,7 @@ from unified_trading_execution.events import (
 )
 from unified_trading_execution.risk import RiskConfig
 from unified_trading_execution.state import (
+    UNRESOLVED_ORDER_SUBMISSION_REASON,
     HaltConfig,
     HaltStateMachine,
     ReconciliationResult,
@@ -75,7 +78,12 @@ from unified_trading_execution.types.order import (
     FillRecord,
     OrderModification,
     OrderRecord,
+    OrderRecoveryContext,
+    OrderResolution,
+    OrderResolutionKind,
     OrderResult,
+    OrderSubmissionIntent,
+    OrderSubmissionState,
     UnifiedOrder,
 )
 from unified_trading_execution.types.position import Balance, Position
@@ -290,6 +298,10 @@ class Engine:
         # (get_positions / get_balance) reflect the platform before the first
         # reconciliation pass.  Best-effort: never raises.
         await self._seed_local_mirror()
+
+        # Resolve submissions left outstanding by a crash or ambiguous failure
+        # before exposing the engine. An unresolved intent halts its instrument.
+        await self._recover_outstanding_intents()
 
         # Seed known order IDs from existing state
         try:
@@ -626,21 +638,57 @@ class Engine:
                 rate_limit_budget=self._effective_budget(),
                 order=order,
             )
-        except TimeoutError:
-            # Section 9.2: query platform before allowing retry
+        except TimeoutError as exc:
+            # Section 9.2: resolve the submission before allowing a retry.
+            # A found order is success; authoritative absence re-raises (safe to
+            # retry); anything else halts the instrument as unresolved.
             cid = order.client_order_id or client_order_id
-            if cid is not None:
+            if cid is None:
+                raise
+            intent = await self._store.get_order_submission_intent(cid)
+            if intent is None:
+                # A custom store without intent persistence: keep the legacy
+                # lookup so existing backends keep working.
                 existing = await self._adapter.get_order_by_client_id(cid)
                 if existing is not None:
+                    self._known_order_ids.add(existing.client_order_id)
+                    return existing
+                raise
+
+            resolution = await self._probe_submission(intent)
+            if resolution.kind is OrderResolutionKind.FOUND:
+                recovered = await self._apply_resolution(intent, resolution)
+                if recovered is not None:
                     logger.info(
                         "Timeout on place_order for %s — order exists on platform, "
                         "treating as success (status=%s)",
                         cid,
-                        existing.status.value,
+                        recovered.status.value,
                     )
-                    self._known_order_ids.add(existing.client_order_id)
-                    return existing
-            raise
+                    if recovered.filled_quantity > 0:
+                        await self._seed_position_after_fill(intent.instrument)
+                    return recovered
+            if resolution.kind is OrderResolutionKind.ABSENT:
+                await self._apply_resolution(intent, resolution)
+                raise
+
+            await self._store_intent_state(
+                intent,
+                OrderSubmissionState.UNKNOWN,
+                detail=resolution.detail or "venue outcome unproven",
+            )
+            await self._enter_halt(
+                scope="instrument",
+                instrument=intent.instrument,
+                reason=UNRESOLVED_ORDER_SUBMISSION_REASON,
+                detail=f"submission {intent.client_order_id} unresolved: {resolution.detail}",
+                corr_id=intent.correlation_id,
+                timestamp=_utcnow(),
+            )
+            raise OrderSubmissionUnresolvedError(
+                f"order submission {intent.client_order_id} could not be resolved: "
+                f"{resolution.detail or 'venue outcome unproven'}"
+            ) from exc
 
         self._known_order_ids.add(result.client_order_id)
         self._rate_limit_budget -= 1
@@ -740,6 +788,11 @@ class Engine:
         import time
 
         t0 = time.monotonic()
+
+        # Retry submissions still outstanding from a crash or ambiguous call.
+        # A now-resolved intent releases its unresolved-submission halt; one
+        # that remains unresolved stays halted.
+        await self._recover_outstanding_intents(enter_halt=False)
 
         # Watermark ("clean through"): gates the fill window.  Forward-only
         # bootstrap — on the first pass there is no persisted watermark, so we
@@ -1062,6 +1115,8 @@ class Engine:
         for entry in list(self._halt_machine.active_halts()):
             if entry.scope != "instrument" or entry.instrument is None:
                 continue
+            if entry.reason == UNRESOLVED_ORDER_SUBMISSION_REASON:
+                continue  # clears only when the submission itself resolves
             if entry.instrument in mismatched_instruments:
                 continue  # still mismatched — keep halted
             await self._clear_halt(entry.scope, entry.instrument, corr_id, timestamp)
@@ -1084,6 +1139,8 @@ class Engine:
         #    halt and any instrument halt not already cleared above).
         if result.is_clean:
             for entry in list(self._halt_machine.active_halts()):
+                if entry.reason == UNRESOLVED_ORDER_SUBMISSION_REASON:
+                    continue  # a clean pass is not evidence the submission resolved
                 await self._clear_halt(entry.scope, entry.instrument, corr_id, timestamp)
 
     async def _clear_halt(
@@ -1210,6 +1267,253 @@ class Engine:
             await self._store.delete_halt(scope, instrument)
         except Exception:
             logger.warning("Failed to persist halt clear (scope=%s)", scope)
+
+    # ── Order submission recovery ──────────────────────────────────
+
+    async def _recover_outstanding_intents(self, *, enter_halt: bool = True) -> None:
+        """Resolve submissions left outstanding by a crash or ambiguous call.
+
+        Runs on connect (before new exposure) and at the start of every
+        reconciliation pass. A found or authoritatively absent intent resolves
+        and releases its halt; an indeterminate one stays halted.
+        """
+        try:
+            intents = await self._store.get_unresolved_order_submission_intents()
+        except Exception:
+            logger.warning("Could not load outstanding order submission intents", exc_info=True)
+            return
+
+        for intent in intents:
+            if intent.state is OrderSubmissionState.PREPARED:
+                # Persisted before the adapter call, so no request can have
+                # left. Resolve it instead of probing.
+                await self._store_intent_state(
+                    intent,
+                    OrderSubmissionState.REJECTED,
+                    detail="process stopped before dispatch",
+                )
+                continue
+
+            resolution = await self._probe_submission(intent)
+            if resolution.kind is not OrderResolutionKind.INDETERMINATE:
+                await self._apply_resolution(intent, resolution)
+                continue
+
+            await self._store_intent_state(
+                intent,
+                OrderSubmissionState.UNKNOWN,
+                detail=resolution.detail or "venue outcome unproven",
+            )
+            if enter_halt:
+                await self._enter_halt(
+                    scope="instrument",
+                    instrument=intent.instrument,
+                    reason=UNRESOLVED_ORDER_SUBMISSION_REASON,
+                    detail=(
+                        f"submission {intent.client_order_id} unresolved: "
+                        f"{resolution.detail or 'venue outcome unproven'}"
+                    ),
+                    corr_id=intent.correlation_id,
+                    timestamp=_utcnow(),
+                )
+
+    async def _probe_submission(self, intent: OrderSubmissionIntent) -> OrderResolution:
+        """Ask the adapter to resolve one intent, never raising on lookup errors."""
+        context = OrderRecoveryContext(intent=intent)
+        try:
+            resolution = await self._adapter.recover_order(context)
+        except Exception as exc:
+            return OrderResolution(
+                kind=OrderResolutionKind.INDETERMINATE,
+                detail=f"recovery lookup failed: {type(exc).__name__}: {exc}",
+            )
+        if resolution.kind is not OrderResolutionKind.INDETERMINATE:
+            return resolution
+        try:
+            snapshot = await self._adapter.fetch_platform_order_snapshot(context)
+        except Exception as exc:
+            return OrderResolution(
+                kind=OrderResolutionKind.INDETERMINATE,
+                detail=f"snapshot lookup failed: {type(exc).__name__}: {exc}",
+            )
+        if snapshot is not None:
+            return OrderResolution(kind=OrderResolutionKind.FOUND, snapshot=snapshot)
+        return resolution
+
+    async def _apply_resolution(
+        self, intent: OrderSubmissionIntent, resolution: OrderResolution
+    ) -> OrderResult | None:
+        """Persist a resolved intent and return the order result when found."""
+        if resolution.kind is OrderResolutionKind.ABSENT:
+            await self._store_intent_state(
+                intent,
+                OrderSubmissionState.RESOLVED,
+                detail=resolution.detail or "venue reports no such order",
+            )
+            await self._clear_intent_halt(intent.instrument)
+            return None
+        if resolution.kind is OrderResolutionKind.INDETERMINATE:
+            await self._store_intent_state(
+                intent,
+                OrderSubmissionState.UNKNOWN,
+                detail=resolution.detail or "venue outcome unproven",
+            )
+            return None
+
+        result = self._result_from_resolution(intent, resolution)
+        existing = await self._store.get_order(intent.client_order_id)
+        if existing is None:
+            record = self._record_from_intent(intent, result)
+            await self._store.upsert_order(record)
+            self._event_bus.publish(
+                OrderPlacedEvent(
+                    event_id=_new_id(),
+                    timestamp=_utcnow(),
+                    adapter_name=self._adapter.platform_name,
+                    account_id=self._adapter.account_id,
+                    correlation_id=intent.correlation_id,
+                    order=record,
+                )
+            )
+            await self._store.write_audit_event(
+                AuditEvent(
+                    event_id=_new_id(),
+                    timestamp=_utcnow(),
+                    adapter_name=self._adapter.platform_name,
+                    account_id=self._adapter.account_id,
+                    correlation_id=intent.correlation_id,
+                    event_type="order.recovered",
+                    payload={
+                        "client_order_id": intent.client_order_id,
+                        "platform_order_id": result.platform_order_id,
+                        "status": result.status.value,
+                    },
+                )
+            )
+        self._known_order_ids.add(result.client_order_id)
+        await self._store_intent_state(
+            intent,
+            OrderSubmissionState.RESOLVED,
+            detail=resolution.detail,
+            platform_order_id=result.platform_order_id,
+        )
+        await self._clear_intent_halt(intent.instrument)
+        return result
+
+    async def _store_intent_state(
+        self,
+        intent: OrderSubmissionIntent,
+        state: OrderSubmissionState,
+        *,
+        detail: str | None = None,
+        platform_order_id: str | None = None,
+    ) -> None:
+        """Best-effort intent transition — recovery must not fail on a write."""
+        updated = replace(
+            intent,
+            state=state,
+            updated_at=_utcnow(),
+            detail=detail if detail is not None else intent.detail,
+            platform_order_id=(
+                platform_order_id if platform_order_id is not None else intent.platform_order_id
+            ),
+        )
+        try:
+            await self._store.upsert_order_submission_intent(updated)
+        except Exception:
+            logger.warning(
+                "Failed to persist order submission intent %s as %s",
+                intent.client_order_id,
+                state.value,
+            )
+
+    def _result_from_resolution(
+        self, intent: OrderSubmissionIntent, resolution: OrderResolution
+    ) -> OrderResult:
+        if resolution.result is not None:
+            return replace(resolution.result, client_order_id=intent.client_order_id)
+        snapshot = resolution.snapshot
+        assert snapshot is not None, "FOUND resolution must carry a result or snapshot"
+        return OrderResult(
+            client_order_id=intent.client_order_id,
+            platform_order_id=snapshot.platform_order_id,
+            status=snapshot.status,
+            filled_quantity=snapshot.filled_quantity,
+            average_fill_price=snapshot.average_fill_price,
+            created_at=intent.submitted_at,
+            updated_at=snapshot.updated_at,
+        )
+
+    def _record_from_intent(
+        self, intent: OrderSubmissionIntent, result: OrderResult
+    ) -> OrderRecord:
+        return OrderRecord(
+            instrument=intent.instrument,
+            order_type=intent.order_type,
+            side=intent.side,
+            quantity=intent.quantity,
+            time_in_force=intent.time_in_force,
+            client_order_id=intent.client_order_id,
+            price=intent.price,
+            stop_price=intent.stop_price,
+            reduce_only=intent.reduce_only,
+            client_tag=intent.client_tag,
+            take_profit=intent.take_profit,
+            stop_loss=intent.stop_loss,
+            platform_order_id=result.platform_order_id,
+            status=result.status,
+            filled_quantity=result.filled_quantity,
+            average_fill_price=result.average_fill_price,
+            correlation_id=intent.correlation_id,
+            created_at=result.created_at,
+            updated_at=result.updated_at,
+            expire_at=intent.expire_at,
+        )
+
+    async def _clear_intent_halt(self, instrument: Instrument) -> None:
+        """Release an unresolved-submission halt once its intent resolves.
+
+        A halt for any other reason on the same instrument is left untouched.
+        """
+        if (
+            self._halt_machine.halt_reason("instrument", instrument)
+            != UNRESOLVED_ORDER_SUBMISSION_REASON
+        ):
+            return
+        if not self._halt_machine.try_clear_halt(
+            "instrument", instrument=instrument, reconciliation_is_clean=True
+        ):
+            return  # MANUAL mode: the user must clear it
+        corr_id = _new_id()
+        timestamp = _utcnow()
+        self._event_bus.publish(
+            HaltClearedEvent(
+                event_id=_new_id(),
+                timestamp=timestamp,
+                adapter_name=self._adapter.platform_name,
+                account_id=self._adapter.account_id,
+                correlation_id=corr_id,
+                scope="instrument",
+                instrument=instrument,
+                cleared_by="automatic",
+            )
+        )
+        await self._store.write_halt_event(
+            HaltEvent(
+                event_id=_new_id(),
+                timestamp=timestamp,
+                adapter_name=self._adapter.platform_name,
+                account_id=self._adapter.account_id,
+                correlation_id=corr_id,
+                action="cleared",
+                scope="instrument",
+                instrument=instrument,
+                reason="order_submission_resolved",
+                detail="",
+                cleared_by="automatic",
+            )
+        )
+        await self._persist_halt_clear("instrument", instrument)
 
     # ── Manual halt clearing ───────────────────────────────────────
 

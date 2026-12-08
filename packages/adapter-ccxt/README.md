@@ -1,0 +1,170 @@
+# unified-trading-execution-ccxt
+
+Development harness for the CCXT adapter that ships inside
+[unified-trading-execution](https://github.com/aineurog/unified-trading-execution).
+
+The adapter source lives in the core distribution at
+`packages/core/src/unified_trading_execution/ccxt/`. This package holds the tests
+and installs the pinned CCXT release. It ships no Python packages of its own.
+
+## Status
+
+The adapter is a breadth tier path to crypto exchanges that do not have a
+dedicated adapter. It never enables an exchange because CCXT lists it: a client
+can only be constructed for an exact reviewed profile in the allowlist.
+
+The first slice is Kraken spot. It covers market, limit, stop, and stop limit
+orders; client order ID round trip; instrument metadata; balances; open orders;
+fills; submission recovery; ticker and candle reads; and reconciliation. The
+shipped allowlist records Kraken spot as a `candidate`, so the adapter refuses
+to construct a client for it by default. Kraken advertises no sandbox or demo
+environment at the pinned release, so validation needs a documented live test
+with minimal funds or a substitute venue.
+
+The second reviewed profile is OKX linear swaps in the demo environment, in net
+account mode, recorded as `certified`. It replaces Kraken spot as the venue
+validation substitute because Kraken offers no test environment. Demo
+conformance runs passed every check, and the runs are recorded with their
+evidence at `certifications/okx-swap-linear.md`.
+
+OKX linear swaps in a net account implement position protection as owned
+`conditional` and `oco` algo orders sized with `closeFraction="1"`, so a trigger
+closes the whole net position. Set, get, and clear are available, an unmentioned
+side keeps its price and trigger type, and only market execution on trigger with
+a `last` or `mark` basis is accepted. The recorded `--protection` demo run
+certifies `PROTECTION` for the shipped profile; every other reviewed profile
+raises `NotImplementedError` instead of reporting a false absence. Before
+cancelling, set and partial clear check every remaining trigger against a fresh
+quote, so a trigger on the wrong side of the market is refused while the
+position keeps its protection.
+
+Synthetic trailing runs on that protection with no OKX specific adapter code.
+Core auto routing sends a trailing request to synthetic mode because no native
+position scoped trail is proven, writes the stop through the owned protection,
+and preserves a static take profit through the merge. A ratchet rewrites the
+stop and re-places the pair as an `oco`. Native `move_order_stop` is explicitly
+unsupported. The recorded `--trailing` demo run certifies `TRAILING`, and the
+matrix reports it because the profile certifies both protection and trailing.
+
+Private streams are implemented behind `STREAMS` evidence: a profile that
+certifies them builds the client from `ccxt.pro` and supervises order, fill,
+balance, and position watches with reconnect and REST gap repair. OKX linear
+swaps in the demo environment certify `STREAMS` after the recorded demo run; no
+other shipped profile does, and streams never downgrade silently to polling. The
+demo conformance harness validates the supervisor with `--streams`.
+
+## Installation
+
+```bash
+pip install "unified-trading-execution[ccxt]"
+```
+
+`pip install "unified-trading-execution[all]"` also installs CCXT. The extra pins
+`ccxt==4.5.95`. For a source checkout:
+
+```bash
+pip install -e packages/core
+pip install -e packages/adapter-ccxt
+```
+
+## Capability reporting
+
+The capability matrix joins reviewed profile evidence with the implementation.
+A feature is enabled only when both are true:
+
+```python
+from unified_trading_execution.ccxt import capability_matrix_rows
+
+matrix = adapter.capability_matrix(instrument)
+print(matrix.enabled)
+print(matrix.denied)
+for row in capability_matrix_rows([matrix]):
+    print(row)
+```
+
+The read only probe reports what the configured account can see without
+writing, placing, or cancelling anything:
+
+```python
+from unified_trading_execution.ccxt import probe_ccxt
+
+report = await probe_ccxt(adapter, instruments=[instrument])
+for row in report.as_rows():
+    print(row["check"], row["status"], row["detail"])
+```
+
+## Running tests
+
+```bash
+pytest packages/adapter-ccxt/tests/
+```
+
+The suite covers profile selection, capability reporting, Kraken spot and OKX
+linear swap order translation, trigger orders, recovery, reconciliation, market
+data, rate limits, the read only probe, private stream translation and
+supervision, the owned position protection contract, synthetic trailing over
+that protection, and the explicit unsupported native trailing contract. It uses
+deterministic fakes for the vendor client; no live account is used.
+
+## Demo conformance
+
+`conformance/okx_swap_linear_demo.py` is the operator run pass used to validate
+the OKX linear swap demo profile against the demo venue. It reads credentials from
+`OKX_DEMO_API_KEY`, `OKX_DEMO_API_SECRET`, and `OKX_DEMO_PASSPHRASE` for a net
+position mode demo account, and never prints them.
+
+```bash
+# Read only: market resolution, balances, positions, open orders, fills
+python packages/adapter-ccxt/conformance/okx_swap_linear_demo.py
+
+# Place, read back, recover, and cancel a regular limit and a trigger order
+python packages/adapter-ccxt/conformance/okx_swap_linear_demo.py --execute
+
+# Also place a small market order and confirm a fill joins
+python packages/adapter-ccxt/conformance/okx_swap_linear_demo.py --market-order
+
+# Validate private streams for the shipped profile
+python packages/adapter-ccxt/conformance/okx_swap_linear_demo.py --streams
+
+# Exercise position TP/SL set, get, and clear on one opened position
+python packages/adapter-ccxt/conformance/okx_swap_linear_demo.py --protection
+
+# Exercise synthetic trailing over the owned protection on one opened position
+python packages/adapter-ccxt/conformance/okx_swap_linear_demo.py --trailing
+```
+
+The `--streams` pass builds the client from `ccxt.pro` under the shipped
+profile, then places and cancels orders and confirms that the supervisor
+publishes the open, cancelled, and filled states, the fill, the position, and
+the balance before the run exits. It places and cancels real demo orders.
+
+The `--protection` pass requires a flat instrument, opens one market position,
+then reads empty protection, sets a stop loss, sets a take profit while keeping
+the stop, confirms the orders stay out of the order mirror, clears each side,
+and reads empty again. It clears owned protection and closes the position reduce
+only on the way out, even when a step fails.
+
+The `--trailing` pass also requires a flat instrument and opens one market
+position, then attaches a 2 percent synthetic trail with a static 5 percent take
+profit through the real core manager. It confirms the state is synthetic and
+armed, the stop and take profit are on the venue, a ratchet moves the stop while
+keeping the take profit, and cancelling with clear removes the owned protection.
+It clears protection and closes the position reduce only on the way out, even
+when a step fails. `--streams`, `--protection`, and `--trailing` are mutually
+exclusive, and `--protection` and `--trailing` imply `--execute`.
+
+Every step prints one `PASS`, `FAIL`, or `SKIP` line, and the process exits non
+zero when a check fails. Resting orders are cancelled on exit. Add `--symbol`
+to pin a CCXT unified symbol and `--quantity` to change the contract size. The
+harness is not part of the automated suite and is never run by CI.
+
+## Upgrade procedure
+
+A CCXT version bump is a new certification input. Read the CCXT changelog, re-run
+the unit and contract suites against the new pin, re-validate any sandbox
+profile whose venue behavior changed, mark profiles stale when evidence is
+invalidated, and update the pin and release notes together.
+
+## License
+
+Apache License 2.0. See the [LICENSE](../../LICENSE) file at the repository root.

@@ -57,10 +57,12 @@ enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
 [[tool.mypy.overrides]]
 module = [
     "unified_trading_execution.bybit.*",
+    "unified_trading_execution.ccxt.*",
     "unified_trading_execution.ctrader.*",
     "unified_trading_execution.hyperliquid.*",
     "uuid_extensions",
     "pybit.*",
+    "ccxt.*",
     "MetaTrader5",
     "ib_async.*",
     "hyperliquid.*",
@@ -99,6 +101,7 @@ source_modules = [
 ]
 forbidden_modules = [
     "unified_trading_execution.bybit",
+    "unified_trading_execution.ccxt",
     "unified_trading_execution.ctrader",
     "unified_trading_execution.mt5",
     "unified_trading_execution.ibkr",
@@ -112,6 +115,7 @@ name = "Adapters must never import each other"
 type = "forbidden"
 source_modules = ["unified_trading_execution.bybit"]
 forbidden_modules = [
+    "unified_trading_execution.ccxt",
     "unified_trading_execution.ctrader",
     "unified_trading_execution.mt5",
     "unified_trading_execution.ibkr",
@@ -126,6 +130,7 @@ type = "forbidden"
 source_modules = ["unified_trading_execution.binance"]
 forbidden_modules = [
     "unified_trading_execution.bybit",
+    "unified_trading_execution.ccxt",
     "unified_trading_execution.ctrader",
     "unified_trading_execution.mt5",
     "unified_trading_execution.ibkr",
@@ -138,6 +143,7 @@ name = "Adapters may only import from core and stdlib/third-party"
 type = "independence"
 modules = [
     "unified_trading_execution.bybit",
+    "unified_trading_execution.ccxt",
     "unified_trading_execution.ctrader",
     "unified_trading_execution.mt5",
     "unified_trading_execution.ibkr",
