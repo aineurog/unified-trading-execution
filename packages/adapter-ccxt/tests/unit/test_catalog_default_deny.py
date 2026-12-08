@@ -43,7 +43,7 @@ class TestShippedEnablement:
     def test_only_the_reviewed_profiles_are_usable(self) -> None:
         usable = {profile.key for profile in DEFAULT_PROFILE_REGISTRY.profiles if profile.is_usable}
 
-        assert usable == {OKX_LINEAR_DEMO, BITGET_LINEAR_DEMO}
+        assert usable == {OKX_LINEAR_DEMO}
 
     def test_okx_certifies_exactly_the_reviewed_features(self) -> None:
         okx = DEFAULT_PROFILE_REGISTRY.resolve(OKX_LINEAR_DEMO, account_mode="net")
@@ -61,21 +61,9 @@ class TestShippedEnablement:
             }
         )
 
-    def test_bitget_certifies_only_the_mock_tested_features(self) -> None:
-        bitget = DEFAULT_PROFILE_REGISTRY.resolve(BITGET_LINEAR_DEMO)
-
-        assert bitget.capabilities == frozenset(
-            {
-                ProfileCapability.ORDER_TYPES,
-                ProfileCapability.CLIENT_ORDER_ID,
-                ProfileCapability.POSITION_IDENTITY,
-                ProfileCapability.RECONCILIATION,
-                ProfileCapability.MARKET_DATA,
-                ProfileCapability.STREAMS,
-                ProfileCapability.PROTECTION,
-                ProfileCapability.TRAILING,
-            }
-        )
+    def test_bitget_is_held_until_its_record_exists(self) -> None:
+        with pytest.raises(UnsupportedProfileError, match="not reviewed"):
+            DEFAULT_PROFILE_REGISTRY.resolve(BITGET_LINEAR_DEMO)
 
 
 class TestCatalogChanges:

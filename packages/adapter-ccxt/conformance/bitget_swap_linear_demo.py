@@ -8,9 +8,9 @@ profile. It reads credentials from the environment and never prints them:
     BITGET_DEMO_PASSPHRASE
 
 The demo environment is Bitget paper trading (the ``PAPTRADING`` header); the
-keys must come from the Bitget demo platform. The profile certifies order
-types, client order ids, reconciliation, market data, private streams, and
-position protection with synthetic trailing.
+keys must come from the Bitget demo platform. The script configures the account
+as a UTA account, so generic STOP and STOP_LIMIT orders are not advertised and
+the trigger pass is skipped; all other advertised capabilities are exercised.
 
 Read only by default. Pass ``--execute`` to place and cancel orders; add
 ``--market-order`` to place a small market order so a fill can be joined, or
@@ -19,7 +19,8 @@ open one position and exercise the position TP/SL set, get, and clear
 contract; it starts flat and closes the position on the way out. Pass
 ``--trailing`` to open one position and exercise core synthetic trailing
 over the owned protection, from attach through a ratchet and a clear on
-cancel.
+cancel. ``--streams`` runs standalone and must not be combined with
+``--execute`` or ``--market-order``.
 
 Every step prints one ``PASS``, ``FAIL``, or ``SKIP`` line. The exit code is
 non zero when any check fails. Resting orders are cancelled on exit.
@@ -177,6 +178,7 @@ def _load_config(report: Report) -> CcxtConfig | None:
         api_secret=os.environ["BITGET_DEMO_API_SECRET"],
         password=os.environ["BITGET_DEMO_PASSPHRASE"],
         account_mode="net",
+        options={"uta": True},
     )
 
 
@@ -1294,40 +1296,47 @@ async def _run(args: argparse.Namespace) -> int:
         await _place_and_cancel(adapter, limit, "regular", report)
         resting.remove(limit.client_order_id or "")
 
-        try:
-            trigger_ticker = await adapter.fetch_ticker(instrument)
-        except Exception as exc:
-            report.check("trigger.reference", False, _error(exc))
-            return report.exit_code
-        trigger_mid = _mid_price(trigger_ticker)
-        if trigger_mid is None or trigger_mid <= 0:
-            report.check("trigger.reference", False, "no mid, last, or mark price")
-            return report.exit_code
-        client = adapter._require_client()
-        symbol = adapter._order_symbol(client, instrument)
-        formatted_trigger_price = adapter._format_price(
-            client, symbol, trigger_mid * Decimal("1.03")
-        )
+        if OrderType.STOP not in adapter.supported_order_types():
+            report.skip(
+                "trigger",
+                "this account type does not accept generic trigger orders",
+            )
+            report.skip("trigger_fill_join", "a fired trigger depends on market movement")
+        else:
+            try:
+                trigger_ticker = await adapter.fetch_ticker(instrument)
+            except Exception as exc:
+                report.check("trigger.reference", False, _error(exc))
+                return report.exit_code
+            trigger_mid = _mid_price(trigger_ticker)
+            if trigger_mid is None or trigger_mid <= 0:
+                report.check("trigger.reference", False, "no mid, last, or mark price")
+                return report.exit_code
+            client = adapter._require_client()
+            symbol = adapter._order_symbol(client, instrument)
+            formatted_trigger_price = adapter._format_price(
+                client, symbol, trigger_mid * Decimal("1.03")
+            )
 
-        trigger = UnifiedOrder(
-            instrument=instrument,
-            order_type=OrderType.STOP,
-            side=OrderSide.BUY,
-            quantity=quantity,
-            time_in_force=TimeInForce.GTC,
-            client_order_id=str(uuid.uuid4()),
-            stop_price=Decimal(formatted_trigger_price),
-        )
-        resting.append(trigger.client_order_id or "")
-        report.info(
-            "trigger.reference",
-            (
-                f"type=mark_price mark={trigger_ticker.mark} mid={trigger_mid} "
-                f"trigger={formatted_trigger_price}"
-            ),
-        )
-        await _place_and_cancel(adapter, trigger, "trigger", report)
-        resting.remove(trigger.client_order_id or "")
+            trigger = UnifiedOrder(
+                instrument=instrument,
+                order_type=OrderType.STOP,
+                side=OrderSide.BUY,
+                quantity=quantity,
+                time_in_force=TimeInForce.GTC,
+                client_order_id=str(uuid.uuid4()),
+                stop_price=Decimal(formatted_trigger_price),
+            )
+            resting.append(trigger.client_order_id or "")
+            report.info(
+                "trigger.reference",
+                (
+                    f"type=mark_price mark={trigger_ticker.mark} mid={trigger_mid} "
+                    f"trigger={formatted_trigger_price}"
+                ),
+            )
+            await _place_and_cancel(adapter, trigger, "trigger", report)
+            resting.remove(trigger.client_order_id or "")
 
         if args.market_order:
             await _fill_pass(adapter, instrument, quantity, report)
@@ -1379,6 +1388,10 @@ def main(argv: list[str] | None = None) -> int:
         help="open one position and exercise synthetic trailing; implies --execute",
     )
     args = parser.parse_args(argv)
+    if args.streams and (args.execute or args.market_order):
+        parser.error(
+            "--streams runs standalone; do not combine it with --execute or --market-order"
+        )
     if args.market_order or args.protection or args.trailing:
         args.execute = True
     return asyncio.run(_run(args))

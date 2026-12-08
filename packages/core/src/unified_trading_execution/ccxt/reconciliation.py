@@ -85,6 +85,8 @@ def translate_open_order(
         client_order_id = f"ccxt-{platform_order_id}"
 
     if exchange_id == "bitget":
+        if _is_bitget_uta_protection(entry):
+            return None
         entry = _bitget_normalized_amount(entry)
 
     if exchange_id == "okx":
@@ -404,6 +406,17 @@ def _okx_trigger_order_price(entry: Mapping[str, object]) -> Decimal | None:
     if raw <= 0:
         return None
     return _decimal(raw, "price")
+
+
+def _is_bitget_uta_protection(entry: Mapping[str, object]) -> bool:
+    """Return whether *entry* is a Bitget UTA position TPSL strategy order.
+
+    The UTA strategy listing reports attached protection with ``type=tpsl`` and
+    no ``planType``, unlike the classic ``profit_loss`` plan shape. It is venue
+    protection, not a user order, so it is never imported.
+    """
+    info = entry.get("info")
+    return isinstance(info, Mapping) and info.get("type") == "tpsl"
 
 
 def _bitget_plan_type(entry: Mapping[str, object]) -> str | None:

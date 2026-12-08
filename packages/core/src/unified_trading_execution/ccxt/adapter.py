@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import inspect
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -443,7 +442,14 @@ class CcxtAdapter(Adapter):
     # ------------------------------------------------------------------
 
     def supported_order_types(self) -> frozenset[OrderType]:
-        """Return the order types every certified profile must express."""
+        """Return the order types this profile can accept.
+
+        A Bitget account can place generic trigger orders only when it is
+        confirmed classic. A UTA account, or an account whose type is not
+        configured, must not advertise them because the guard refuses them.
+        """
+        if self._is_bitget and self._config.options.get("uta") is not False:
+            return _SUPPORTED_ORDER_TYPES - {OrderType.STOP, OrderType.STOP_LIMIT}
         return _SUPPORTED_ORDER_TYPES
 
     async def fetch_instrument_spec(self, instrument: Instrument) -> InstrumentSpec:
@@ -497,7 +503,7 @@ class CcxtAdapter(Adapter):
         if (
             self._is_bitget
             and order.order_type in (OrderType.STOP, OrderType.STOP_LIMIT)
-            and await self._bitget_uses_uta(client)
+            and self._bitget_uses_uta()
         ):
             raise UnsupportedOrderTypeError(
                 "Bitget UTA does not support generic STOP/STOP_LIMIT through CCXT "
@@ -553,27 +559,32 @@ class CcxtAdapter(Adapter):
         )
         return result
 
-    async def _bitget_uses_uta(self, client: Any) -> bool:
-        options = getattr(client, "options", None)
-        if isinstance(options, Mapping):
-            uta_option = options.get("uta")
-            if isinstance(uta_option, bool):
-                return uta_option
+    def _bitget_uses_uta(self) -> bool:
+        """Return the configured Bitget account type.
 
-        detect_uta = getattr(client, "handle_uta_and_params", None)
-        if not callable(detect_uta):
-            raise PlatformError("Cannot determine Bitget account type before trigger placement")
-        resolution_result = detect_uta({}, "createOrder", False)
-        if not inspect.isawaitable(resolution_result):
-            raise PlatformError("CCXT returned a non-awaitable Bitget account-type resolution")
-        resolution = await resolution_result
-        if (
-            not isinstance(resolution, (list, tuple))
-            or not resolution
-            or not isinstance(resolution[0], bool)
-        ):
-            raise PlatformError("CCXT returned an invalid Bitget account-type resolution")
-        return resolution[0]
+        CCXT's own detection catches a failed settings probe and caches the
+        result as a classic account, so reading the client options would make a
+        failed probe indistinguishable from a real classic account. Only an
+        explicit value in the adapter configuration is accepted. An unknown
+        account type fails closed instead of forwarding a trigger as a regular
+        order.
+        """
+        uta_option = self._config.options.get("uta")
+        if isinstance(uta_option, bool):
+            return uta_option
+        raise PlatformError(
+            "Bitget account type is not configured; set options['uta'] to True "
+            "or False before placing trigger orders"
+        )
+
+    def _bitget_client_filter_supported(self) -> bool:
+        """Whether Bitget filters a listing by client order id for this account.
+
+        The UTA order and strategy listings ignore the filter and forward the
+        field to the venue as an unknown parameter, so it is sent only for a
+        confirmed classic account.
+        """
+        return self._config.options.get("uta") is False
 
     async def modify_order(self, modification: OrderModification) -> OrderResult:
         """Amend a resting Kraken spot limit order.
@@ -1329,9 +1340,9 @@ class CcxtAdapter(Adapter):
 
         A feature is enabled only when the resolved profile certifies it and
         this adapter exposes it for *instrument*. OKX linear swaps in net mode
-        implement position protection as owned protective algo orders; it
-        stays disabled here until the shipped profile records that evidence.
-        Native trailing is unsupported for every reviewed profile today.
+        implement position protection as owned protective algo orders, and the
+        shipped profile records that evidence. Native trailing is unsupported
+        for every reviewed profile today.
         """
         return build_capability_matrix(
             self._profile,
@@ -2739,8 +2750,9 @@ class CcxtAdapter(Adapter):
 
         ``trigger=True`` selects the plan order endpoint (``normal_plan``);
         ``plan_type`` selects another plan listing such as ``profit_loss`` for
-        position TPSL orders. ``clientOrderId`` is filtered server side when
-        given. A symbol scoped call lets CCXT derive the product type.
+        position TPSL orders. A symbol scoped call lets CCXT derive the product
+        type. ``clientOrderId`` is filtered server side only for a confirmed
+        classic account; the UTA listing ignores it, so it is not sent there.
         """
         params: dict[str, object] = {
             "type": "swap",
@@ -2753,7 +2765,7 @@ class CcxtAdapter(Adapter):
             params["planType"] = plan_type
         elif trigger:
             params["trigger"] = True
-        if client_order_id is not None:
+        if client_order_id is not None and self._bitget_client_filter_supported():
             params["clientOrderId"] = client_order_id
         response = await self._call(
             "fetch_open_orders",
@@ -2775,7 +2787,9 @@ class CcxtAdapter(Adapter):
 
         ``fetch_closed_orders`` keeps only filled orders, so the combined
         canceled-and-closed listing is used directly; both statuses stay in
-        the entries for the caller to interpret.
+        the entries for the caller to interpret. ``clientOrderId`` is filtered
+        server side only for a confirmed classic account, because the UTA
+        listing ignores it.
         """
         params: dict[str, object] = {
             "paginate": True,
@@ -2785,7 +2799,7 @@ class CcxtAdapter(Adapter):
             params["productType"] = product_type
         if trigger:
             params["trigger"] = True
-        if client_order_id is not None:
+        if client_order_id is not None and self._bitget_client_filter_supported():
             params["clientOrderId"] = client_order_id
         response = await self._call(
             "fetch_canceled_and_closed_orders",
@@ -3047,7 +3061,7 @@ class CcxtAdapter(Adapter):
         position_id: str,
     ) -> list[Mapping[str, object]]:
         """Return the adapter's pending TPSL plan orders for one position."""
-        if await self._bitget_uses_uta(client):
+        if self._bitget_uses_uta():
             response = await self._call(
                 "fetch_open_orders",
                 lambda: client.fetch_open_orders(
@@ -3079,7 +3093,7 @@ class CcxtAdapter(Adapter):
         entries: list[Mapping[str, object]],
     ) -> None:
         """Cancel owned TPSL plan orders through the plan cancel endpoint."""
-        uta = await self._bitget_uses_uta(client)
+        uta = self._bitget_uses_uta()
         for entry in entries:
             order_id = entry.get("id")
             symbol = entry.get("symbol")
@@ -3146,7 +3160,7 @@ class CcxtAdapter(Adapter):
         request: dict[str, object],
     ) -> None:
         """Submit one position TPSL request and reject a venue refusal."""
-        if await self._bitget_uses_uta(client):
+        if self._bitget_uses_uta():
             response = await self._call(
                 "place_order",
                 lambda: client.privateUtaPostV3TradePlaceStrategyOrder(request),
@@ -3186,7 +3200,7 @@ class CcxtAdapter(Adapter):
         if not isinstance(settle, str) or not settle.strip():
             raise PlatformError(f"Bitget market {symbol!r} has no settle currency")
         settle = settle.strip().upper()
-        if await self._bitget_uses_uta(client):
+        if self._bitget_uses_uta():
             return build_bitget_uta_position_tpsl_request(
                 position_id=position_id,
                 venue_symbol=venue_symbol.strip(),

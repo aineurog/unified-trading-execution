@@ -27,7 +27,11 @@ from unified_trading_execution.ccxt.profiles import (
     ExchangeProfileKey,
     ProfileCertification,
 )
-from unified_trading_execution.errors import OrderNotFoundError, UnsupportedOrderTypeError
+from unified_trading_execution.errors import (
+    OrderNotFoundError,
+    PlatformError,
+    UnsupportedOrderTypeError,
+)
 from unified_trading_execution.trailing.types import TrailingBasis
 from unified_trading_execution.types.enums import (
     AssetClass,
@@ -374,13 +378,19 @@ def factory(monkeypatch: pytest.MonkeyPatch) -> RecordingFactory:
     return recording
 
 
-async def connected(factory: RecordingFactory) -> tuple[CcxtAdapter, FakeBitgetExchange]:
+async def connected(
+    factory: RecordingFactory,
+    *,
+    uta: bool | None = False,
+) -> tuple[CcxtAdapter, FakeBitgetExchange]:
+    options: Mapping[str, object] = {} if uta is None else {"uta": uta}
     config = CcxtConfig(
         "bitget",
         market_type=CcxtMarketType.SWAP,
         subtype="linear",
         environment=CcxtEnvironment.DEMO,
         account_mode="net",
+        options=options,
     )
     adapter = CcxtAdapter(config, profile_registry=TEST_REGISTRY)
     await adapter.connect()
@@ -489,13 +499,78 @@ async def test_stop_order_sends_the_trigger_price(factory: RecordingFactory) -> 
 async def test_uta_rejects_generic_trigger_orders_before_submission(
     factory: RecordingFactory, order_type: OrderType
 ) -> None:
-    adapter, exchange = await connected(factory)
-    exchange.options["uta"] = True
+    adapter, exchange = await connected(factory, uta=True)
 
     with pytest.raises(UnsupportedOrderTypeError, match="Bitget UTA"):
         await adapter.place_order(make_order(order_type))
 
     assert not any(name == "create_order" for name, _ in exchange.calls)
+
+
+async def test_classic_account_advertises_the_generic_trigger_types(
+    factory: RecordingFactory,
+) -> None:
+    adapter, _ = await connected(factory)
+
+    assert {OrderType.STOP, OrderType.STOP_LIMIT} <= adapter.supported_order_types()
+
+
+async def test_uta_account_does_not_advertise_generic_trigger_types(
+    factory: RecordingFactory,
+) -> None:
+    adapter, _ = await connected(factory, uta=True)
+    advertised = adapter.supported_order_types()
+
+    assert OrderType.STOP not in advertised
+    assert OrderType.STOP_LIMIT not in advertised
+    assert OrderType.LIMIT in advertised
+
+
+async def test_unconfigured_account_type_fails_closed_for_trigger_orders(
+    factory: RecordingFactory,
+) -> None:
+    adapter, exchange = await connected(factory, uta=None)
+
+    with pytest.raises(PlatformError, match="account type is not configured"):
+        await adapter.place_order(make_order(OrderType.STOP))
+
+    assert not any(name == "create_order" for name, _ in exchange.calls)
+
+
+async def test_unconfigured_account_type_still_allows_regular_orders(
+    factory: RecordingFactory,
+) -> None:
+    adapter, _ = await connected(factory, uta=None)
+
+    result = await adapter.place_order(make_order(OrderType.LIMIT))
+
+    assert result.status is OrderStatus.OPEN
+
+
+async def test_classic_listing_filters_by_client_order_id(
+    factory: RecordingFactory,
+) -> None:
+    adapter, exchange = await connected(factory)
+
+    await adapter._bitget_open_entries(
+        exchange, trigger=True, client_order_id=BITGET_CLIENT_ORDER_ID
+    )
+
+    params = [entry for name, entry in exchange.calls if name == "fetch_open_orders"][-1]
+    assert params["clientOrderId"] == BITGET_CLIENT_ORDER_ID
+
+
+async def test_uta_listing_omits_the_client_order_filter(
+    factory: RecordingFactory,
+) -> None:
+    adapter, exchange = await connected(factory, uta=True)
+
+    await adapter._bitget_open_entries(
+        exchange, trigger=True, client_order_id=BITGET_CLIENT_ORDER_ID
+    )
+
+    params = [entry for name, entry in exchange.calls if name == "fetch_open_orders"][-1]
+    assert "clientOrderId" not in params
 
 
 async def test_stop_limit_order_sends_trigger_and_price(factory: RecordingFactory) -> None:
@@ -930,8 +1005,7 @@ async def test_fetch_positions_derives_the_leg_id_for_uta_entries(
 async def test_modify_position_tpsl_matches_the_derived_leg_id(
     factory: RecordingFactory,
 ) -> None:
-    adapter, exchange = await connected(factory)
-    exchange.options["uta"] = True
+    adapter, exchange = await connected(factory, uta=True)
     exchange.positions = [make_uta_position()]
 
     await adapter.modify_position_tpsl(
@@ -958,8 +1032,7 @@ async def test_modify_position_tpsl_matches_the_derived_leg_id(
 async def test_uta_position_protection_reads_and_clears_strategy_order(
     factory: RecordingFactory,
 ) -> None:
-    adapter, exchange = await connected(factory)
-    exchange.options["uta"] = True
+    adapter, exchange = await connected(factory, uta=True)
     exchange.positions = [make_uta_position()]
 
     await adapter.modify_position_tpsl(

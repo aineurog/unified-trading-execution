@@ -221,7 +221,8 @@ class CcxtProfileRegistry:
 # The shipped allowlist. Kraken spot stays a candidate until its first slice
 # passes a venue test. OKX linear swaps are validated against the demo
 # environment, which is the substitute used because Kraken advertises no sandbox
-# at the pinned CCXT release.
+# at the pinned CCXT release. Bitget linear swaps stay out of the shipped
+# allowlist until their certification record exists.
 DEFAULT_PROFILE_REGISTRY = CcxtProfileRegistry(
     (
         ProfileCertification(
@@ -256,38 +257,6 @@ DEFAULT_PROFILE_REGISTRY = CcxtProfileRegistry(
                 "client order id. Validated by the recorded demo conformance run, "
                 "including private stream delivery, position protection, and "
                 "synthetic trailing."
-            ),
-        ),
-        ProfileCertification(
-            key=ExchangeProfileKey(
-                "bitget",
-                CcxtMarketType.SWAP,
-                "linear",
-                CcxtEnvironment.DEMO,
-            ),
-            status=CertificationStatus.MOCK_TESTED,
-            capabilities=frozenset(
-                {
-                    ProfileCapability.ORDER_TYPES,
-                    ProfileCapability.CLIENT_ORDER_ID,
-                    ProfileCapability.POSITION_IDENTITY,
-                    ProfileCapability.RECONCILIATION,
-                    ProfileCapability.MARKET_DATA,
-                    ProfileCapability.STREAMS,
-                    ProfileCapability.PROTECTION,
-                    ProfileCapability.TRAILING,
-                }
-            ),
-            notes=(
-                "Bitget linear swaps in the demo (PAPTRADING) environment. "
-                "Trigger orders route through the mix place-plan-order endpoint "
-                "as normal_plan entries; position TP/SL is owned pos_profit/"
-                "pos_loss TPSL plan orders placed through place-pos-tpsl, and "
-                "trailing is core synthetic over that protection. UTA position "
-                "payloads carry no venue position id, so leg identity is "
-                "derived as symbol:side:createdTime. Private streams use "
-                "ccxt.pro watch orders and fills. Mock tested only; demo "
-                "conformance evidence is pending."
             ),
         ),
     )

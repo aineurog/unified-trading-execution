@@ -1053,6 +1053,23 @@ def test_bitget_venue_protection_plans_are_skipped(plan_type: str) -> None:
     assert order is None
 
 
+def test_bitget_uta_protection_strategy_orders_are_skipped() -> None:
+    order = translate_open_order(
+        bitget_order_entry(
+            type="tpsl",
+            price=None,
+            triggerPrice=None,
+            amount=None,
+            info={"type": "tpsl", "clientOid": BITGET_CLIENT_ORDER_ID},
+        ),
+        instrument=BTC_USDT_SWAP,
+        fallback_time=NOW,
+        exchange_id="bitget",
+    )
+
+    assert order is None
+
+
 def test_bitget_plan_without_a_trigger_price_is_rejected() -> None:
     with pytest.raises(PlatformError, match="trigger price"):
         translate_open_order(
