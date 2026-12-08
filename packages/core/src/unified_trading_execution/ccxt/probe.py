@@ -6,8 +6,9 @@ Each check reports the evidence it gathered: available, unavailable, not
 applicable to the market family, or not tested because no safe read exists.
 Missing evidence is never upgraded to support.
 
-Errors are reported by exception type only. Venue messages can echo request
-parameters, so the probe never copies them into a report.
+Errors are reported by exception type and a truncated message. Venue messages
+can echo request parameters, so the message is collapsed to one line and capped
+at 200 characters before it is copied into a report.
 """
 
 from __future__ import annotations

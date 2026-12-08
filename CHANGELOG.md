@@ -29,7 +29,7 @@ versioning once it reaches a stable API.
   nothing, and no feature is inferred from CCXT `has` flags.
 - A read only probe that reports market resolution, balances, positions, open
   orders, fills, and client ID evidence. It never writes, never places orders,
-  and reports failures by exception type only.
+  and reports failures by exception type with a truncated venue message.
 - Private streams behind `STREAMS` evidence. A profile that certifies them
   builds the client from `ccxt.pro` and supervises order, fill, balance, and
   position watches with per identity dedup, capped reconnect backoff, and a

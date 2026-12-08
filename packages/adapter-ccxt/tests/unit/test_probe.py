@@ -322,7 +322,7 @@ async def test_probe_reports_a_private_read_failure(
     balances = report.check("balances")
     assert balances is not None
     assert balances.status is ProbeStatus.UNAVAILABLE
-    assert balances.detail == "failed: PlatformConnectionError"
+    assert balances.detail == "failed: PlatformConnectionError: venue down"
     assert report.check("ticker:BTC").status is ProbeStatus.AVAILABLE
 
 
