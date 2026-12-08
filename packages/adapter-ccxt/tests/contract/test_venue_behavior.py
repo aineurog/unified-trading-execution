@@ -1,0 +1,404 @@
+"""Contract suite every CCXT venue behavior must satisfy.
+
+The static map in :mod:`unified_trading_execution.ccxt.venues` is the only
+place a profile key binds to a venue module. This suite proves three properties
+for that map and the behaviors it resolves:
+
+* resolution picks exactly one behavior per venue identity and falls back to
+  the unified default otherwise, regardless of environment;
+* the capability matrix reports a feature only when the profile certifies it
+  and the behavior declares it on a connected client;
+* a behavior that declares position protection can set, read, preserve, and
+  clear owned legs, including on a flat position.
+
+The focused venue fakes come from the detailed unit suites so this contract
+cannot drift from the fixtures those suites already exercise.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, replace
+from decimal import Decimal
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import ccxt.async_support as ccxt_async
+import pytest
+
+from unified_trading_execution.ccxt.adapter import CcxtAdapter
+from unified_trading_execution.ccxt.config import CcxtConfig
+from unified_trading_execution.ccxt.profiles import (
+    DEFAULT_PROFILE_REGISTRY,
+    CcxtEnvironment,
+    CcxtMarketType,
+    CcxtProfileRegistry,
+    CertificationStatus,
+    ExchangeProfileKey,
+    ProfileCapability,
+    ProfileCertification,
+    resolve_profile,
+)
+from unified_trading_execution.ccxt.venues import VENUE_BEHAVIORS, resolve_venue_behavior
+from unified_trading_execution.ccxt.venues.base import VenueBehavior
+from unified_trading_execution.ccxt.venues.okx import OkxLinearSwapBehavior
+from unified_trading_execution.errors import UnsupportedProfileError
+from unified_trading_execution.types.enums import AssetClass
+from unified_trading_execution.types.instrument import Instrument
+from unified_trading_execution.types.order import TpSlAttachment
+
+_UNIT_DIR = Path(__file__).resolve().parents[1] / "unit"
+
+
+def _load_test_module(name: str) -> ModuleType:
+    """Load a sibling unit suite so both suites share one focused fake."""
+    path = _UNIT_DIR / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"_contract_{name}", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_CAPS = _load_test_module("test_capabilities")
+_OKX = _load_test_module("test_okx_protection")
+_BITGET = _load_test_module("test_bitget_adapter")
+
+SWAP = CcxtMarketType.SWAP
+DEMO = CcxtEnvironment.DEMO
+PROTECTION = ProfileCapability.PROTECTION
+
+KRAKEN_SPOT = Instrument(
+    symbol="BTC",
+    quote_currency="USD",
+    asset_class=AssetClass.SPOT,
+    platform_symbol="BTC/USD",
+)
+OKX_KEY = ExchangeProfileKey("okx", SWAP, "linear", DEMO)
+BITGET_KEY = ExchangeProfileKey("bitget", SWAP, "linear", DEMO)
+
+
+def _registry_for(key: ExchangeProfileKey) -> CcxtProfileRegistry:
+    return CcxtProfileRegistry(
+        (ProfileCertification(key=key, status=CertificationStatus.MOCK_TESTED),)
+    )
+
+
+def _adapter_for(key: ExchangeProfileKey) -> CcxtAdapter:
+    return CcxtAdapter(
+        CcxtConfig(
+            key.exchange_id,
+            market_type=key.market_type,
+            subtype=key.subtype,
+            environment=key.environment,
+        ),
+        profile_registry=_registry_for(key),
+    )
+
+
+def _identity(key: ExchangeProfileKey) -> tuple[str, CcxtMarketType, str | None]:
+    return (key.exchange_id, key.market_type, key.subtype)
+
+
+# ---------------------------------------------------------------------------
+# Resolution
+# ---------------------------------------------------------------------------
+
+
+def test_each_venue_identity_maps_to_one_behavior() -> None:
+    identities = [_identity(key) for key in VENUE_BEHAVIORS]
+    assert len(identities) == len(set(identities))
+    assert all(issubclass(behavior, VenueBehavior) for behavior in VENUE_BEHAVIORS.values())
+
+
+def test_mapped_profiles_resolve_the_mapped_behavior() -> None:
+    for key, behavior_type in VENUE_BEHAVIORS.items():
+        adapter = _adapter_for(key)
+        assert type(adapter._behavior) is behavior_type
+
+
+def test_resolution_ignores_the_environment() -> None:
+    profile = ProfileCertification(key=OKX_KEY, status=CertificationStatus.MOCK_TESTED)
+    adapter = _adapter_for(OKX_KEY)
+
+    for environment in CcxtEnvironment:
+        variant = replace(profile, key=replace(profile.key, environment=environment))
+        assert type(resolve_venue_behavior(variant, adapter)) is OkxLinearSwapBehavior
+
+
+def test_unmapped_identity_uses_the_unified_default() -> None:
+    key = ExchangeProfileKey("kraken", SWAP, "linear")
+    adapter = _adapter_for(key)
+
+    assert type(adapter._behavior) is VenueBehavior
+
+
+def test_every_shipped_profile_reaches_the_behavior_suite() -> None:
+    for profile in DEFAULT_PROFILE_REGISTRY.profiles:
+        matches = [
+            behavior
+            for key, behavior in VENUE_BEHAVIORS.items()
+            if _identity(key) == _identity(profile.key)
+        ]
+        assert len(matches) == 1, profile.key
+
+
+def test_denied_shipped_profiles_do_not_resolve_through_the_allowlist() -> None:
+    for profile in DEFAULT_PROFILE_REGISTRY.profiles:
+        if profile.is_usable:
+            continue
+        with pytest.raises(UnsupportedProfileError):
+            resolve_profile(profile.key)
+
+
+def test_held_out_venue_is_denied_by_the_shipped_allowlist() -> None:
+    with pytest.raises(UnsupportedProfileError):
+        resolve_profile(BITGET_KEY)
+
+
+def test_every_shipped_profile_venue_is_mapped() -> None:
+    mapped = {_identity(key) for key in VENUE_BEHAVIORS}
+    shipped = {_identity(profile.key) for profile in DEFAULT_PROFILE_REGISTRY.profiles}
+
+    assert shipped <= mapped
+
+
+# ---------------------------------------------------------------------------
+# Capability truth
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ProtectedVenue:
+    """One venue whose behavior declares and implements position protection."""
+
+    name: str
+    connect: Callable[
+        [pytest.MonkeyPatch, frozenset[ProfileCapability]],
+        Awaitable[tuple[CcxtAdapter, Any]],
+    ]
+    instrument: Instrument
+    position_id: str
+    take_profit_price: str
+    stop_loss_price: str
+    seed_open: Callable[[Any], None]
+    seed_flat: Callable[[Any], None]
+    protective_count: Callable[[Any], int]
+
+
+@dataclass(frozen=True)
+class OrderTypeVenue:
+    """One venue whose behavior declares its accepted order types."""
+
+    name: str
+    connect: Callable[[pytest.MonkeyPatch], Awaitable[tuple[CcxtAdapter, Any]]]
+    instrument: Instrument
+
+
+async def _connect_okx(
+    monkeypatch: pytest.MonkeyPatch,
+    capabilities: frozenset[ProfileCapability],
+) -> tuple[CcxtAdapter, Any]:
+    recording = _OKX.RecordingFactory()
+    monkeypatch.setattr(ccxt_async, "okx", recording)
+    return await _OKX.connected(recording, _OKX.registry(*capabilities))
+
+
+async def _connect_bitget(
+    monkeypatch: pytest.MonkeyPatch,
+    capabilities: frozenset[ProfileCapability],
+) -> tuple[CcxtAdapter, Any]:
+    recording = _BITGET.RecordingFactory()
+    monkeypatch.setattr(ccxt_async, "bitget", recording)
+    registry = CcxtProfileRegistry(
+        (
+            ProfileCertification(
+                key=BITGET_KEY,
+                status=CertificationStatus.MOCK_TESTED,
+                capabilities=frozenset(capabilities),
+            ),
+        )
+    )
+    config = CcxtConfig(
+        "bitget",
+        market_type=SWAP,
+        subtype="linear",
+        environment=DEMO,
+        account_mode="net",
+        options={"uta": False},
+    )
+    adapter = CcxtAdapter(config, profile_registry=registry)
+    await adapter.connect()
+    return adapter, recording.instances[0]
+
+
+async def _connect_kraken(monkeypatch: pytest.MonkeyPatch) -> tuple[CcxtAdapter, Any]:
+    adapter = await _CAPS.connected(monkeypatch, market=_CAPS.SPOT_MARKET)
+    return adapter, None
+
+
+def _seed_okx_open(exchange: Any) -> None:
+    exchange.positions = [exchange.position_entry()]
+
+
+def _seed_okx_flat(exchange: Any) -> None:
+    exchange.positions = [exchange.position_entry(contracts="0")]
+
+
+def _seed_bitget_open(exchange: Any) -> None:
+    exchange.positions = [_BITGET.make_position()]
+
+
+def _seed_bitget_flat(exchange: Any) -> None:
+    exchange.positions = [_BITGET.make_position(contracts=0)]
+
+
+def _okx_protective_count(exchange: Any) -> int:
+    return len(exchange.protection)
+
+
+def _bitget_protective_count(exchange: Any) -> int:
+    count = 0
+    for entry in exchange.live.values():
+        info = entry.get("info")
+        if isinstance(info, Mapping) and (info.get("planType") or info.get("type") == "tpsl"):
+            count += 1
+    return count
+
+
+PROTECTED_VENUES = (
+    ProtectedVenue(
+        name="okx-linear-swap",
+        connect=_connect_okx,
+        instrument=_OKX.BTC_USD_SWAP,
+        position_id=_OKX.POSITION_ID,
+        take_profit_price="51000",
+        stop_loss_price="49000",
+        seed_open=_seed_okx_open,
+        seed_flat=_seed_okx_flat,
+        protective_count=_okx_protective_count,
+    ),
+    ProtectedVenue(
+        name="bitget-linear-swap",
+        connect=_connect_bitget,
+        instrument=_BITGET.BTC_USDT_SWAP,
+        position_id="pos-1",
+        take_profit_price="35000",
+        stop_loss_price="28000",
+        seed_open=_seed_bitget_open,
+        seed_flat=_seed_bitget_flat,
+        protective_count=_bitget_protective_count,
+    ),
+)
+
+ORDER_TYPE_VENUES = (
+    OrderTypeVenue(name="kraken-spot", connect=_connect_kraken, instrument=KRAKEN_SPOT),
+    OrderTypeVenue(
+        name="okx-linear-swap",
+        connect=lambda mp: _connect_okx(mp, frozenset()),
+        instrument=_OKX.BTC_USD_SWAP,
+    ),
+    OrderTypeVenue(
+        name="bitget-linear-swap",
+        connect=lambda mp: _connect_bitget(mp, frozenset()),
+        instrument=_BITGET.BTC_USDT_SWAP,
+    ),
+)
+
+
+async def _assert_matrix_contract(
+    protected: ProtectedVenue,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    certified, venue = await protected.connect(monkeypatch, frozenset({PROTECTION}))
+    protected.seed_open(venue)
+    declared = certified.position_protection_capability(protected.instrument)
+    matrix = certified.capability_matrix(protected.instrument)
+
+    assert declared.supported is True
+    assert matrix.supports(PROTECTION) is True
+    assert matrix.order_types == certified.supported_order_types()
+    await certified.disconnect()
+
+    uncertified, venue = await protected.connect(monkeypatch, frozenset())
+    protected.seed_open(venue)
+    assert uncertified.position_protection_capability(protected.instrument).supported is True
+    assert uncertified.capability_matrix(protected.instrument).supports(PROTECTION) is False
+    await uncertified.disconnect()
+
+
+async def _assert_protection_contract(
+    protected: ProtectedVenue,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, venue = await protected.connect(monkeypatch, frozenset())
+    instrument = protected.instrument
+    position_id = protected.position_id
+    take_profit = TpSlAttachment(trigger_price=Decimal(protected.take_profit_price))
+    stop_loss = TpSlAttachment(trigger_price=Decimal(protected.stop_loss_price))
+    protected.seed_open(venue)
+
+    assert await adapter.get_position_tpsl(instrument, position_id) == (None, None)
+
+    await adapter.modify_position_tpsl(instrument, position_id, stop_loss=stop_loss)
+    read = await adapter.get_position_tpsl(instrument, position_id)
+    assert read is not None
+    assert read[0] is None
+    assert read[1] is not None and read[1].trigger_price == stop_loss.trigger_price
+
+    await adapter.modify_position_tpsl(instrument, position_id, take_profit=take_profit)
+    read = await adapter.get_position_tpsl(instrument, position_id)
+    assert read is not None
+    assert read[0] is not None and read[0].trigger_price == take_profit.trigger_price
+    assert read[1] is not None and read[1].trigger_price == stop_loss.trigger_price
+    assert await adapter.fetch_open_orders() == {}
+    assert protected.protective_count(venue) > 0
+
+    await adapter.clear_position_tpsl(instrument, position_id, stop_loss=True)
+    read = await adapter.get_position_tpsl(instrument, position_id)
+    assert read is not None
+    assert read[0] is not None and read[0].trigger_price == take_profit.trigger_price
+    assert read[1] is None
+
+    await adapter.clear_position_tpsl(instrument, position_id, take_profit=True)
+    assert await adapter.get_position_tpsl(instrument, position_id) == (None, None)
+    assert protected.protective_count(venue) == 0
+
+    await adapter.modify_position_tpsl(instrument, position_id, stop_loss=stop_loss)
+    protected.seed_flat(venue)
+    await adapter.clear_position_tpsl(instrument, position_id, stop_loss=True)
+    assert protected.protective_count(venue) == 0
+    assert await adapter.get_position_tpsl(instrument, position_id) is None
+
+    await adapter.disconnect()
+
+
+@pytest.mark.parametrize("protected", PROTECTED_VENUES, ids=lambda case: case.name)
+async def test_matrix_contract(
+    protected: ProtectedVenue,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _assert_matrix_contract(protected, monkeypatch)
+
+
+@pytest.mark.parametrize("protected", PROTECTED_VENUES, ids=lambda case: case.name)
+async def test_protection_contract_for_venue(
+    protected: ProtectedVenue,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _assert_protection_contract(protected, monkeypatch)
+
+
+@pytest.mark.parametrize("venue", ORDER_TYPE_VENUES, ids=lambda case: case.name)
+async def test_declared_order_types_drive_the_matrix(
+    venue: OrderTypeVenue,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, _ = await venue.connect(monkeypatch)
+
+    declared = adapter._behavior.declared_order_types()
+    assert adapter.supported_order_types() == declared
+    assert adapter.capability_matrix(venue.instrument).order_types == declared
+    await adapter.disconnect()

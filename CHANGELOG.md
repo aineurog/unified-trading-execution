@@ -78,9 +78,23 @@ versioning once it reaches a stable API.
 
 ### Changed
 
+- The CCXT adapter now keeps each venue's divergences in one behavior module
+  under `unified_trading_execution/ccxt/venues/`, resolved from a static map
+  when the adapter is built. The generic mechanics stay in the adapter and the
+  shared default, and the behavior match ignores the environment so a demo or
+  sandbox variant reuses its venue. Order request, create reply, REST open
+  order, stream, position, and fill translation are behavior hooks, so the
+  adapter no longer selects a translator by exchange name. Kraken spot, OKX
+  linear swap, and Bitget linear swap behavior, including the capability
+  matrix, is unchanged.
+- A venue behavior contract in `tests/contract/test_venue_behavior.py`
+  parameterizes every mapped venue and fails when a declared capability is not
+  implemented. Position protection set, get, clear, side preservation, and flat
+  handling are proven for each behavior that declares it.
 - The README, installation guide, platform index, and MkDocs navigation now
   cover the `ccxt` extra. A new CCXT guide documents configuration, the profile
-  model, capability reporting, the probe, and the upgrade procedure.
+  model, the venue behavior model, capability reporting, the probe, and the
+  upgrade procedure.
 
 ### Fixed
 

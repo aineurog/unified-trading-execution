@@ -168,6 +168,57 @@ The registry rejects duplicate keys, the exchange families `oanda` and
 and swaps, Bybit linear and inverse swaps, Hyperliquid swaps). Use the native
 adapters for those.
 
+## Venue behavior modules
+
+One `CcxtAdapter` serves every profile, but venues diverge in order routing,
+client order id shape, position identity, protection, and stream translation.
+Each profile resolves exactly one `VenueBehavior` when the adapter is built.
+The adapter keeps the generic mechanics and delegates only the divergent
+points, so a venue module holds its overrides and nothing else.
+
+Bindings live in one static map in
+`unified_trading_execution/ccxt/venues/__init__.py`. The reviewed profiles
+bind Kraken spot to `KrakenSpotBehavior`, OKX linear swap to
+`OkxLinearSwapBehavior`, and Bitget linear swap to `BitgetLinearSwapBehavior`.
+A profile with no entry keeps the unified default in `venues/base.py`, which is
+the generic path every venue starts from.
+
+Resolution matches the exchange, market type, and subtype, and deliberately
+ignores the environment. A demo or sandbox variant of a reviewed venue reuses
+its behavior instead of silently falling back to the generic path. A held out
+venue keeps a behavior module and a test registry, but stays out of the shipped
+allowlist until its certification record exists; the default registry denies
+it.
+
+Order translation is a hook too. The behavior builds the venue request
+(`build_order_request`), parses the create reply (`parse_order_result`), and
+translates REST open orders, streamed orders, streamed positions, and fills
+(`translate_open_entry`, `translate_stream_order`, `translate_stream_position`,
+`resolve_fill_client_order_id`). The adapter never passes an exchange name to a
+translator; the behavior supplies its own identity. The default delegates to
+the shared pure helpers in `ccxt/orders.py`, `ccxt/reconciliation.py`, and
+`ccxt/streams.py`, which hold no adapter state and stay independently testable.
+A venue with a request shape or raw status field the shared helpers do not
+cover overrides the matching hook instead of editing those helpers.
+
+Adding a venue is additive:
+
+1. Add the certification record, or hold the profile out of the shipped
+   registry.
+2. Add `ccxt/venues/<exchange>.py` with the profile keys and only the methods
+   that differ from the default.
+3. Add one entry to the static map.
+4. Add a case to `tests/contract/test_venue_behavior.py`. The suite fails when
+   a behavior declares a capability the implementation does not honor, and it
+   requires set, get, clear, side preservation, and flat leg handling for every
+   behavior that declares position protection.
+
+Do not add an exchange name or an `_is_<exchange>` predicate to `adapter.py` or
+to the generic default in `venues/base.py`. A new venue's semantics belong in
+its behavior module. The shared translation helpers keep their identity keyed
+branches only for the profiles they already cover; extend them only when a
+reviewed venue needs the shared shape, otherwise override the hook.
+
 ## Configuration
 
 All settings go through an immutable `CcxtConfig`:
