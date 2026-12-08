@@ -18,9 +18,10 @@ an exact reviewed profile, and the profile must be usable.
     the shipped allowlist waits for venue validation.
 
     The second reviewed profile is OKX linear swaps in the demo environment,
-    recorded as `mock_tested`. It is usable, but only against the OKX demo
-    environment and only in net account mode. It has not been validated against
-    the venue yet. Do not point this adapter at live funds.
+    recorded as `certified` after the recorded demo conformance runs for
+    streams, position protection, and synthetic trailing. It is usable only
+    against the OKX demo environment and only in net account mode. Do not point
+    this adapter at live funds.
 
 ## Installation
 
@@ -371,8 +372,10 @@ Each check reports one of four statuses:
 
 The probe reports `client_order_id` as available only when a readable record
 already echoes a client order ID. It never places an order to manufacture that
-evidence. Errors are reported by exception type only, because venue messages can
-echo request parameters. Output is deterministic against the same inputs.
+evidence. Errors are reported by exception type with a truncated venue message;
+the message is collapsed to one line and capped at 200 characters because venue
+messages can echo request parameters. Output is deterministic against the same
+inputs.
 
 The adapter must be connected before you call the probe; otherwise it raises
 `UteError`.
