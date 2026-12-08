@@ -10,10 +10,12 @@ import pytest
 from unified_trading_execution.ccxt.orders import (
     build_order_request,
     entry_client_order_id,
+    from_bitget_client_order_id,
     from_okx_client_order_id,
     is_same_client_order_id,
     map_order_status,
     parse_order_result,
+    to_bitget_client_order_id,
     to_kraken_client_order_id,
     to_okx_client_order_id,
     to_venue_client_order_id,
@@ -628,3 +630,253 @@ def test_okx_missing_state_falls_back_to_the_unified_status() -> None:
 def test_okx_unknown_state_is_rejected() -> None:
     with pytest.raises(PlatformError, match="OKX order status"):
         map_order_status({"info": {"state": "mystery"}}, exchange_id="okx")
+
+
+# ---------------------------------------------------------------------------
+# Bitget client order IDs
+# ---------------------------------------------------------------------------
+
+BITGET_CLIENT_ORDER_ID = CLIENT_ORDER_ID.replace("-", "")
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (CLIENT_ORDER_ID, BITGET_CLIENT_ORDER_ID),
+        (CLIENT_ORDER_ID.upper(), BITGET_CLIENT_ORDER_ID),
+        ("DA8E4AD59B78481C93E589746B0CF91F", "da8e4ad59b78481c93e589746b0cf91f"),
+    ],
+)
+def test_accepted_bitget_client_order_ids(raw: str, expected: str) -> None:
+    assert to_bitget_client_order_id(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "arb-20240509-001",
+        "A" * 31,
+        "A" * 33,
+        "has space",
+        "café-orders",
+    ],
+)
+def test_rejected_bitget_client_order_ids(raw: str) -> None:
+    with pytest.raises(InvalidOrderError, match="never truncates"):
+        to_bitget_client_order_id(raw)
+
+
+def test_bitget_client_order_id_round_trips_to_the_dashed_uuid() -> None:
+    venue_id = to_bitget_client_order_id(CLIENT_ORDER_ID)
+
+    assert from_bitget_client_order_id(venue_id) == CLIENT_ORDER_ID
+
+
+def test_from_bitget_client_order_id_leaves_non_hex_verbatim() -> None:
+    assert from_bitget_client_order_id("not-a-uuid") == "not-a-uuid"
+
+
+def test_venue_client_order_id_dispatches_bitget() -> None:
+    assert to_venue_client_order_id("bitget", CLIENT_ORDER_ID) == BITGET_CLIENT_ORDER_ID
+
+
+def test_bitget_entry_reads_the_unified_client_id_first() -> None:
+    entry = {"clientOrderId": BITGET_CLIENT_ORDER_ID, "info": {"clientOid": "A" * 32}}
+
+    assert entry_client_order_id(entry, exchange_id="bitget") == CLIENT_ORDER_ID
+
+
+def test_bitget_entry_falls_back_to_the_raw_client_oid() -> None:
+    entry = {"info": {"clientOid": BITGET_CLIENT_ORDER_ID}}
+
+    assert entry_client_order_id(entry, exchange_id="bitget") == CLIENT_ORDER_ID
+
+
+def test_bitget_entry_without_any_client_id_is_none() -> None:
+    assert entry_client_order_id({"info": {}}, exchange_id="bitget") is None
+
+
+def test_bitget_ids_compare_across_dashed_and_plain_shapes() -> None:
+    assert is_same_client_order_id(BITGET_CLIENT_ORDER_ID, CLIENT_ORDER_ID, exchange_id="bitget")
+    assert is_same_client_order_id(CLIENT_ORDER_ID, CLIENT_ORDER_ID, exchange_id="bitget")
+    assert not is_same_client_order_id("A" * 32, CLIENT_ORDER_ID, exchange_id="bitget")
+    assert not is_same_client_order_id(None, CLIENT_ORDER_ID, exchange_id="bitget")
+
+
+# ---------------------------------------------------------------------------
+# Bitget request mapping
+# ---------------------------------------------------------------------------
+
+
+def build_bitget(order: UnifiedOrder, **overrides: object):
+    arguments: dict[str, object] = {
+        "exchange_id": "bitget",
+        "market_type": CcxtMarketType.SWAP,
+        "subtype": "linear",
+        "symbol": "BTC/USDT:USDT",
+        "amount": "0.5",
+        "price": "30000.1",
+        "stop_price": "29000.0",
+    }
+    arguments.update(overrides)
+    return build_order_request(order, **arguments)  # type: ignore[arg-type]
+
+
+def test_bitget_market_order_sends_the_client_id() -> None:
+    request = build_bitget(make_order(OrderType.MARKET, side=OrderSide.SELL))
+
+    assert request.order_type == "market"
+    assert request.side == "sell"
+    assert request.price is None
+    assert request.params == {"clientOrderId": BITGET_CLIENT_ORDER_ID}
+
+
+def test_bitget_limit_order_carries_price_and_client_id() -> None:
+    request = build_bitget(make_order(OrderType.LIMIT))
+
+    assert request.order_type == "limit"
+    assert request.price == "30000.1"
+    assert request.params == {"clientOrderId": BITGET_CLIENT_ORDER_ID}
+
+
+@pytest.mark.parametrize("time_in_force", [TimeInForce.IOC, TimeInForce.FOK])
+def test_bitget_limit_carries_non_gtc_time_in_force(time_in_force: TimeInForce) -> None:
+    request = build_bitget(make_order(OrderType.LIMIT, time_in_force=time_in_force))
+
+    assert request.params["timeInForce"] == time_in_force.value
+
+
+def test_bitget_trigger_market_uses_the_plan_order_namespace() -> None:
+    request = build_bitget(make_order(OrderType.STOP, side=OrderSide.SELL))
+
+    assert request.order_type == "market"
+    assert request.price is None
+    assert request.params == {
+        "clientOrderId": BITGET_CLIENT_ORDER_ID,
+        "triggerPrice": "29000.0",
+        "triggerType": "mark_price",
+    }
+
+
+def test_bitget_trigger_limit_carries_price_and_trigger() -> None:
+    request = build_bitget(make_order(OrderType.STOP_LIMIT))
+
+    assert request.order_type == "limit"
+    assert request.price == "30000.1"
+    assert request.params == {
+        "clientOrderId": BITGET_CLIENT_ORDER_ID,
+        "triggerPrice": "29000.0",
+        "triggerType": "mark_price",
+    }
+
+
+def test_bitget_reduce_only_is_forwarded() -> None:
+    request = build_bitget(make_order(OrderType.LIMIT, reduce_only=True))
+
+    assert request.params["reduceOnly"] is True
+
+
+def test_bitget_position_id_is_rejected() -> None:
+    with pytest.raises(UnsupportedOrderTypeError, match="position_id"):
+        build_bitget(make_order(position_id="BTC/USDT:USDT:LONG"))
+
+
+@pytest.mark.parametrize(
+    "attachment",
+    [
+        TpSlAttachment(trigger_price=Decimal("31000")),
+        TpSlAttachment(trigger_price=Decimal("27000"), limit_price=Decimal("26900")),
+    ],
+)
+def test_bitget_order_level_attachments_are_rejected(attachment: TpSlAttachment) -> None:
+    with pytest.raises(UnsupportedOrderTypeError, match="attachments"):
+        build_bitget(make_order(take_profit=attachment))
+    with pytest.raises(UnsupportedOrderTypeError, match="attachments"):
+        build_bitget(make_order(stop_loss=attachment))
+
+
+@pytest.mark.parametrize(
+    ("order_type", "time_in_force"),
+    [
+        (OrderType.LIMIT, TimeInForce.DAY),
+        (OrderType.LIMIT, TimeInForce.GTD),
+        (OrderType.STOP, TimeInForce.IOC),
+        (OrderType.STOP_LIMIT, TimeInForce.FOK),
+    ],
+)
+def test_bitget_unsupported_time_in_force_is_rejected(
+    order_type: OrderType, time_in_force: TimeInForce
+) -> None:
+    with pytest.raises(UnsupportedOrderTypeError, match="time_in_force"):
+        build_bitget(make_order(order_type, time_in_force=time_in_force))
+
+
+@pytest.mark.parametrize("subtype", [None, "inverse"])
+def test_bitget_requires_the_linear_subtype(subtype: str | None) -> None:
+    with pytest.raises(UnsupportedProfileError, match="Bitget linear swaps"):
+        build_bitget(make_order(OrderType.MARKET), subtype=subtype)
+
+
+# ---------------------------------------------------------------------------
+# Bitget response mapping
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw_status", "expected"),
+    [
+        ("live", OrderStatus.OPEN),
+        ("new", OrderStatus.OPEN),
+        ("partial_fill", OrderStatus.PARTIALLY_FILLED),
+        ("filled", OrderStatus.FILLED),
+        ("cancel", OrderStatus.CANCELLED),
+        ("fail_trigger", OrderStatus.REJECTED),
+    ],
+)
+def test_bitget_raw_statuses_are_mapped(raw_status: str, expected: OrderStatus) -> None:
+    assert map_order_status({"info": {"status": raw_status}}, exchange_id="bitget") is expected
+
+
+@pytest.mark.parametrize(
+    ("plan_status", "expected"),
+    [
+        ("not_trigger", OrderStatus.OPEN),
+        ("live", OrderStatus.OPEN),
+        ("triggered", OrderStatus.FILLED),
+        ("executed", OrderStatus.FILLED),
+        ("fail_trigger", OrderStatus.REJECTED),
+        ("cancel", OrderStatus.CANCELLED),
+    ],
+)
+def test_bitget_plan_statuses_are_mapped(plan_status: str, expected: OrderStatus) -> None:
+    assert map_order_status({"info": {"planStatus": plan_status}}, exchange_id="bitget") is expected
+
+
+def test_bitget_raw_status_wins_over_the_unified_status() -> None:
+    result = parse_order_result(
+        {
+            "id": "ORDER",
+            "status": "open",
+            "info": {"status": "partial_fill"},
+            "filled": "0.25",
+            "average": "30000.5",
+        },
+        client_order_id=CLIENT_ORDER_ID,
+        fallback_time=FALLBACK_TIME,
+        exchange_id="bitget",
+    )
+
+    assert result.status is OrderStatus.PARTIALLY_FILLED
+
+
+def test_bitget_missing_raw_status_falls_back_to_the_unified_status() -> None:
+    assert (
+        map_order_status({"status": "closed", "info": {}}, exchange_id="bitget")
+        is OrderStatus.FILLED
+    )
+
+
+def test_bitget_unknown_status_is_rejected() -> None:
+    with pytest.raises(PlatformError, match="Bitget order status"):
+        map_order_status({"info": {"status": "mystery"}}, exchange_id="bitget")

@@ -234,6 +234,35 @@ class TestPositionStream:
                 position_entry(id=None), instrument=BTC_USD_SWAP, fallback_time=FALLBACK
             )
 
+    def test_bitget_uta_entry_gets_a_derived_leg_id(self) -> None:
+        entry = position_entry(
+            id=None,
+            symbol="BTC/USDT:USDT",
+            side="long",
+            timestamp=BASE_MS,
+            lastUpdateTimestamp=BASE_MS + 1_000,
+            info={"posSide": "long", "createdTime": str(BASE_MS)},
+        )
+
+        position = position_from_stream(
+            entry,
+            instrument=BTC_USD_SWAP,
+            fallback_time=FALLBACK,
+            exchange_id="bitget",
+        )
+
+        assert position.position_id == f"BTC/USDT:USDT:long:{BASE_MS}"
+        assert position.opened_at == datetime.fromtimestamp(BASE_MS / 1000, tz=UTC)
+
+    def test_bitget_uta_entry_without_created_time_is_still_rejected(self) -> None:
+        with pytest.raises(PlatformError):
+            position_from_stream(
+                position_entry(id=None, info={}),
+                instrument=BTC_USD_SWAP,
+                fallback_time=FALLBACK,
+                exchange_id="bitget",
+            )
+
 
 class TestBalanceStream:
     def test_only_named_non_zero_currencies_are_reported(self) -> None:

@@ -7,7 +7,12 @@ from decimal import Decimal
 
 import pytest
 
-from unified_trading_execution.ccxt.positions import parse_balances, parse_position
+from unified_trading_execution.ccxt.positions import (
+    apply_bitget_position_identity,
+    bitget_position_leg_id,
+    parse_balances,
+    parse_position,
+)
 from unified_trading_execution.errors import PlatformError
 from unified_trading_execution.types.enums import AssetClass
 from unified_trading_execution.types.instrument import Instrument
@@ -247,3 +252,81 @@ def test_naive_fallback_time_is_rejected() -> None:
             instrument=BTC_USDT_SWAP,
             fallback_time=datetime(2026, 12, 2, 12, 0),
         )
+
+
+# ---------------------------------------------------------------------------
+# Bitget UTA derived leg identity
+# ---------------------------------------------------------------------------
+
+CREATED_MS = 1_796_386_476_789
+
+
+def uta_position_entry(**overrides: object) -> dict[str, object]:
+    entry: dict[str, object] = {
+        "id": None,
+        "symbol": "BTC/USDT:USDT",
+        "contracts": "0.01",
+        "contractSize": "1",
+        "side": "long",
+        "entryPrice": "51298.2",
+        "timestamp": int((NOW + timedelta(hours=1)).timestamp() * 1000),
+        "lastUpdateTimestamp": int((NOW + timedelta(hours=2)).timestamp() * 1000),
+        "info": {
+            "posSide": "long",
+            "holdMode": "hedge_mode",
+            "createdTime": str(CREATED_MS),
+            "updatedTime": str(int((NOW + timedelta(hours=2)).timestamp() * 1000)),
+        },
+    }
+    entry.update(overrides)
+    return entry
+
+
+def test_bitget_leg_id_is_symbol_side_and_created_time() -> None:
+    assert bitget_position_leg_id(uta_position_entry()) == f"BTC/USDT:USDT:long:{CREATED_MS}"
+
+
+def test_bitget_leg_id_changes_when_the_leg_reopens() -> None:
+    reopened = uta_position_entry(info={"createdTime": str(CREATED_MS + 60_000)})
+
+    assert bitget_position_leg_id(uta_position_entry()) != bitget_position_leg_id(reopened)
+
+
+def test_bitget_leg_id_requires_created_time() -> None:
+    assert bitget_position_leg_id(uta_position_entry(info={})) is None
+    assert bitget_position_leg_id(uta_position_entry(info={"createdTime": "0"})) is None
+
+
+def test_bitget_leg_id_requires_a_known_side() -> None:
+    assert bitget_position_leg_id(uta_position_entry(side=None)) is None
+
+
+def test_apply_bitget_identity_fills_id_and_opened_at() -> None:
+    position = parse_position(uta_position_entry(), instrument=BTC_USDT_SWAP, fallback_time=NOW)
+    assert position.position_id is None
+    # ccxt maps the UTA timestamp to updatedTime, which is not the open time.
+    assert position.opened_at == NOW + timedelta(hours=1)
+
+    resolved = apply_bitget_position_identity(position, uta_position_entry())
+
+    assert resolved.position_id == f"BTC/USDT:USDT:long:{CREATED_MS}"
+    assert resolved.opened_at == datetime.fromtimestamp(CREATED_MS / 1000, tz=UTC)
+    assert resolved.quantity == position.quantity
+    assert resolved.updated_at == position.updated_at
+
+
+def test_apply_bitget_identity_keeps_a_venue_id() -> None:
+    entry = uta_position_entry(id="venue-pos-1")
+    position = parse_position(entry, instrument=BTC_USDT_SWAP, fallback_time=NOW)
+
+    resolved = apply_bitget_position_identity(position, entry)
+
+    assert resolved.position_id == "venue-pos-1"
+    assert resolved.opened_at == datetime.fromtimestamp(CREATED_MS / 1000, tz=UTC)
+
+
+def test_apply_bitget_identity_without_created_time_leaves_position_untouched() -> None:
+    entry = uta_position_entry(info={})
+    position = parse_position(entry, instrument=BTC_USDT_SWAP, fallback_time=NOW)
+
+    assert apply_bitget_position_identity(position, entry) is position

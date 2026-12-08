@@ -25,6 +25,9 @@ from unified_trading_execution.ccxt.profiles import (
 from unified_trading_execution.errors import UnsupportedProfileError
 
 OKX_LINEAR_DEMO = ExchangeProfileKey("okx", CcxtMarketType.SWAP, "linear", CcxtEnvironment.DEMO)
+BITGET_LINEAR_DEMO = ExchangeProfileKey(
+    "bitget", CcxtMarketType.SWAP, "linear", CcxtEnvironment.DEMO
+)
 
 
 def _profile(
@@ -37,10 +40,10 @@ def _profile(
 
 
 class TestShippedEnablement:
-    def test_only_the_reviewed_profile_is_usable(self) -> None:
+    def test_only_the_reviewed_profiles_are_usable(self) -> None:
         usable = {profile.key for profile in DEFAULT_PROFILE_REGISTRY.profiles if profile.is_usable}
 
-        assert usable == {OKX_LINEAR_DEMO}
+        assert usable == {OKX_LINEAR_DEMO, BITGET_LINEAR_DEMO}
 
     def test_okx_certifies_exactly_the_reviewed_features(self) -> None:
         okx = DEFAULT_PROFILE_REGISTRY.resolve(OKX_LINEAR_DEMO, account_mode="net")
@@ -55,6 +58,22 @@ class TestShippedEnablement:
                 ProfileCapability.PROTECTION,
                 ProfileCapability.TRAILING,
                 ProfileCapability.STREAMS,
+            }
+        )
+
+    def test_bitget_certifies_only_the_mock_tested_features(self) -> None:
+        bitget = DEFAULT_PROFILE_REGISTRY.resolve(BITGET_LINEAR_DEMO)
+
+        assert bitget.capabilities == frozenset(
+            {
+                ProfileCapability.ORDER_TYPES,
+                ProfileCapability.CLIENT_ORDER_ID,
+                ProfileCapability.POSITION_IDENTITY,
+                ProfileCapability.RECONCILIATION,
+                ProfileCapability.MARKET_DATA,
+                ProfileCapability.STREAMS,
+                ProfileCapability.PROTECTION,
+                ProfileCapability.TRAILING,
             }
         )
 

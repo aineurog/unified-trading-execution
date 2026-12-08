@@ -253,4 +253,7 @@ def _client_id_check(open_order_ids: int, fill_ids: int) -> ProbeCheck:
 
 
 def _failure_detail(exc: Exception) -> str:
-    return f"failed: {type(exc).__name__}"
+    detail = str(exc).strip().replace("\n", " ")
+    if len(detail) > 200:
+        detail = detail[:197] + "..."
+    return f"failed: {type(exc).__name__}: {detail}" if detail else f"failed: {type(exc).__name__}"

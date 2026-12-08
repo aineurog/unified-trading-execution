@@ -41,9 +41,13 @@ def _okx_demo_linear() -> ExchangeProfileKey:
     return ExchangeProfileKey("okx", CcxtMarketType.SWAP, "linear", CcxtEnvironment.DEMO)
 
 
+def _bitget_demo_linear() -> ExchangeProfileKey:
+    return ExchangeProfileKey("bitget", CcxtMarketType.SWAP, "linear", CcxtEnvironment.DEMO)
+
+
 class TestShippedAllowlist:
     def test_default_registry_lists_the_reviewed_profiles(self) -> None:
-        assert len(DEFAULT_PROFILE_REGISTRY.profiles) == 2
+        assert len(DEFAULT_PROFILE_REGISTRY.profiles) == 3
 
         kraken = DEFAULT_PROFILE_REGISTRY.lookup(_kraken_spot())
         assert kraken is not None
@@ -63,6 +67,23 @@ class TestShippedAllowlist:
         assert okx.certifies(ProfileCapability.TRAILING)
         assert okx.certifies(ProfileCapability.STREAMS)
         assert okx.account_modes == frozenset({"net"})
+
+        bitget = DEFAULT_PROFILE_REGISTRY.lookup(_bitget_demo_linear())
+        assert bitget is not None
+        assert bitget.status is CertificationStatus.MOCK_TESTED
+        assert bitget.is_usable is True
+        assert bitget.certifies(ProfileCapability.ORDER_TYPES)
+        assert bitget.certifies(ProfileCapability.CLIENT_ORDER_ID)
+        assert bitget.certifies(ProfileCapability.POSITION_IDENTITY)
+        assert bitget.certifies(ProfileCapability.RECONCILIATION)
+        assert bitget.certifies(ProfileCapability.MARKET_DATA)
+        assert bitget.certifies(ProfileCapability.STREAMS)
+        assert bitget.certifies(ProfileCapability.PROTECTION)
+        assert bitget.certifies(ProfileCapability.TRAILING)
+
+    def test_bitget_demo_linear_profile_resolves(self) -> None:
+        profile = resolve_profile(_bitget_demo_linear())
+        assert profile.status is CertificationStatus.MOCK_TESTED
 
     def test_candidate_profile_is_denied(self) -> None:
         with pytest.raises(UnsupportedProfileError, match="candidate"):

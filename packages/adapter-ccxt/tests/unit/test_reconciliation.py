@@ -925,3 +925,211 @@ def _recovery_context(*, platform_order_id: str | None = None) -> OrderRecoveryC
         platform_order_id=platform_order_id,
     )
     return OrderRecoveryContext(intent=intent)
+
+
+# ---------------------------------------------------------------------------
+# Bitget linear swap entries
+# ---------------------------------------------------------------------------
+
+BTC_USDT_SWAP = Instrument(
+    symbol="BTC",
+    quote_currency="USDT",
+    asset_class=AssetClass.FUTURES,
+    currency="USDT",
+    multiplier=1,
+    platform_symbol="BTC/USDT:USDT",
+)
+
+BITGET_CLIENT_ORDER_ID = CLIENT_ORDER_ID.replace("-", "")
+
+
+def bitget_order_entry(**overrides: object) -> dict[str, object]:
+    entry: dict[str, object] = {
+        "id": "881669078313766912",
+        "clientOrderId": BITGET_CLIENT_ORDER_ID,
+        "status": "open",
+        "symbol": "BTC/USDT:USDT",
+        "type": "limit",
+        "side": "buy",
+        "price": "30000.1",
+        "amount": "0.5",
+        "filled": "0",
+        "timestamp": int(NOW.timestamp() * 1000),
+        "info": {"status": "live", "clientOid": BITGET_CLIENT_ORDER_ID},
+    }
+    entry.update(overrides)
+    return entry
+
+
+def bitget_plan_entry(**overrides: object) -> dict[str, object]:
+    entry: dict[str, object] = {
+        "id": "PLAN-1",
+        "clientOrderId": BITGET_CLIENT_ORDER_ID,
+        "status": "open",
+        "symbol": "BTC/USDT:USDT",
+        "type": "market",
+        "side": "sell",
+        "price": None,
+        "triggerPrice": "29000",
+        "amount": "0.5",
+        "filled": "0",
+        "timestamp": int(NOW.timestamp() * 1000),
+        "info": {
+            "planType": "normal_plan",
+            "planStatus": "not_trigger",
+            "clientOid": BITGET_CLIENT_ORDER_ID,
+        },
+    }
+    entry.update(overrides)
+    return entry
+
+
+def test_bitget_regular_order_normalizes_the_client_id() -> None:
+    order = translate_open_order(
+        bitget_order_entry(),
+        instrument=BTC_USDT_SWAP,
+        fallback_time=NOW,
+        exchange_id="bitget",
+    )
+
+    assert order is not None
+    assert order.client_order_id == CLIENT_ORDER_ID
+    assert order.order_type is OrderType.LIMIT
+    assert order.price == Decimal("30000.1")
+    assert order.status is OrderStatus.OPEN
+
+
+def test_bitget_regular_order_falls_back_to_the_raw_client_oid() -> None:
+    order = translate_open_order(
+        bitget_order_entry(clientOrderId=None),
+        instrument=BTC_USDT_SWAP,
+        fallback_time=NOW,
+        exchange_id="bitget",
+    )
+
+    assert order is not None
+    assert order.client_order_id == CLIENT_ORDER_ID
+
+
+def test_bitget_plan_market_order_maps_to_stop() -> None:
+    order = translate_open_order(
+        bitget_plan_entry(),
+        instrument=BTC_USDT_SWAP,
+        fallback_time=NOW,
+        exchange_id="bitget",
+    )
+
+    assert order is not None
+    assert order.order_type is OrderType.STOP
+    assert order.stop_price == Decimal("29000")
+    assert order.price is None
+    assert order.client_order_id == CLIENT_ORDER_ID
+    assert order.status is OrderStatus.OPEN
+
+
+def test_bitget_plan_limit_order_maps_to_stop_limit() -> None:
+    order = translate_open_order(
+        bitget_plan_entry(price="28900", type="limit"),
+        instrument=BTC_USDT_SWAP,
+        fallback_time=NOW,
+        exchange_id="bitget",
+    )
+
+    assert order is not None
+    assert order.order_type is OrderType.STOP_LIMIT
+    assert order.stop_price == Decimal("29000")
+    assert order.price == Decimal("28900")
+
+
+@pytest.mark.parametrize("plan_type", ["pos_loss", "pos_profit", "track_plan", "profit_loss"])
+def test_bitget_venue_protection_plans_are_skipped(plan_type: str) -> None:
+    order = translate_open_order(
+        bitget_plan_entry(info={"planType": plan_type, "planStatus": "not_trigger"}),
+        instrument=BTC_USDT_SWAP,
+        fallback_time=NOW,
+        exchange_id="bitget",
+    )
+
+    assert order is None
+
+
+def test_bitget_plan_without_a_trigger_price_is_rejected() -> None:
+    with pytest.raises(PlatformError, match="trigger price"):
+        translate_open_order(
+            bitget_plan_entry(triggerPrice=None),
+            instrument=BTC_USDT_SWAP,
+            fallback_time=NOW,
+            exchange_id="bitget",
+        )
+
+
+def test_bitget_plan_without_plan_type_uses_the_regular_shape() -> None:
+    order = translate_open_order(
+        bitget_plan_entry(
+            info={"planStatus": "not_trigger", "clientOid": BITGET_CLIENT_ORDER_ID},
+            type="market",
+            price=None,
+            triggerPrice=None,
+            stopLossPrice="29000",
+        ),
+        instrument=BTC_USDT_SWAP,
+        fallback_time=NOW,
+        exchange_id="bitget",
+    )
+
+    assert order is not None
+    assert order.order_type is OrderType.STOP
+    assert order.stop_price == Decimal("29000")
+
+
+def test_bitget_snapshot_reads_the_plan_status() -> None:
+    snapshot = to_platform_order_snapshot(
+        bitget_plan_entry(
+            filled="0.2",
+            average="30000",
+            info={
+                "planType": "normal_plan",
+                "planStatus": "triggered",
+                "clientOid": BITGET_CLIENT_ORDER_ID,
+            },
+        ),
+        fallback_time=NOW,
+        exchange_id="bitget",
+    )
+
+    assert snapshot.platform_order_id == "PLAN-1"
+    assert snapshot.platform_client_order_id == CLIENT_ORDER_ID
+    assert snapshot.status is OrderStatus.FILLED
+
+
+def test_bitget_order_id_map_normalizes_client_oids() -> None:
+    mapping = order_id_client_map(
+        [
+            bitget_order_entry(),
+            bitget_plan_entry(id="PLAN-2"),
+        ],
+        exchange_id="bitget",
+    )
+
+    assert mapping == {
+        "881669078313766912": CLIENT_ORDER_ID,
+        "PLAN-2": CLIENT_ORDER_ID,
+    }
+
+
+def test_bitget_fill_own_client_id_is_normalized() -> None:
+    assert (
+        fill_client_order_id(
+            trade_entry(clientOrderId=BITGET_CLIENT_ORDER_ID), {}, exchange_id="bitget"
+        )
+        == CLIENT_ORDER_ID
+    )
+
+
+def test_bitget_fill_joins_through_the_venue_order_id() -> None:
+    assert (
+        fill_client_order_id(
+            trade_entry(order="PLAN-1"), {"PLAN-1": CLIENT_ORDER_ID}, exchange_id="bitget"
+        )
+        == CLIENT_ORDER_ID
+    )

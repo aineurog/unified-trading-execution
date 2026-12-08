@@ -27,7 +27,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from unified_trading_execution.ccxt.positions import parse_balances, parse_position
+from unified_trading_execution.ccxt.positions import (
+    apply_bitget_position_identity,
+    parse_balances,
+    parse_position,
+)
 from unified_trading_execution.ccxt.reconciliation import translate_open_order, translate_trade
 from unified_trading_execution.errors import PlatformError
 from unified_trading_execution.types.instrument import Instrument
@@ -80,15 +84,20 @@ def position_from_stream(
     *,
     instrument: Instrument,
     fallback_time: datetime,
+    exchange_id: str | None = None,
 ) -> Position:
     """Translate one streamed position leg.
 
     An entry without a venue position id is rejected. A stream update is
     incremental, so merging an id less leg by symbol and side could combine two
     hedged positions; the REST snapshot keeps such a leg as ``position_id=None``
-    but a live update must not guess.
+    but a live update must not guess. Bitget UTA is the exception: its payloads
+    carry no position id, so the derived lifetime-qualified id from
+    :func:`apply_bitget_position_identity` is used instead.
     """
     position = parse_position(entry, instrument=instrument, fallback_time=fallback_time)
+    if exchange_id == "bitget":
+        position = apply_bitget_position_identity(position, entry)
     if position.position_id is None:
         raise PlatformError("CCXT position stream entry is missing its position id")
     return position

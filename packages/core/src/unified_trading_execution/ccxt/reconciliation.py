@@ -84,8 +84,16 @@ def translate_open_order(
     if not isinstance(client_order_id, str) or not client_order_id.strip():
         client_order_id = f"ccxt-{platform_order_id}"
 
+    if exchange_id == "bitget":
+        entry = _bitget_normalized_amount(entry)
+
     if exchange_id == "okx":
         shape = _okx_order_shape(entry, platform_order_id)
+        if shape is None:
+            return None
+        order_type, stop_price, price, time_in_force = shape
+    elif exchange_id == "bitget" and _bitget_plan_type(entry) is not None:
+        shape = _bitget_plan_shape(entry, platform_order_id)
         if shape is None:
             return None
         order_type, stop_price, price, time_in_force = shape
@@ -396,6 +404,57 @@ def _okx_trigger_order_price(entry: Mapping[str, object]) -> Decimal | None:
     if raw <= 0:
         return None
     return _decimal(raw, "price")
+
+
+def _bitget_plan_type(entry: Mapping[str, object]) -> str | None:
+    """Return the raw Bitget ``planType`` of a plan order entry, if any."""
+    info = entry.get("info")
+    if not isinstance(info, Mapping):
+        return None
+    plan_type = info.get("planType")
+    if isinstance(plan_type, str) and plan_type.strip():
+        return plan_type.strip()
+    return None
+
+
+def _bitget_plan_shape(
+    entry: Mapping[str, object],
+    platform_order_id: str,
+) -> tuple[OrderType, Decimal | None, Decimal | None, TimeInForce] | None:
+    """Return the order shape for a Bitget plan order entry.
+
+    ``None`` marks a plan order this profile does not model (position TP/SL,
+    trailing, or any plan type other than ``normal_plan``); it is venue
+    protection, not a user order. A ``normal_plan`` entry is the user's own
+    trigger order: the unified ``triggerPrice`` is the stop and the unified
+    ``price`` (the venue ``executePrice``) makes it a stop limit when present.
+    """
+    if _bitget_plan_type(entry) != "normal_plan":
+        return None
+    stop_price = _optional_positive(entry.get("triggerPrice"), "triggerPrice")
+    if stop_price is None:
+        raise PlatformError(f"Bitget plan order {platform_order_id} is missing a trigger price")
+    price = _optional_positive(entry.get("price"), "price")
+    order_type = OrderType.STOP_LIMIT if price is not None else OrderType.STOP
+    return order_type, stop_price, price, TimeInForce.GTC
+
+
+def _bitget_normalized_amount(entry: Mapping[str, object]) -> Mapping[str, object]:
+    """Return *entry* with ``amount`` filled from ``info.qty`` when absent.
+
+    Bitget reports ``amount=None`` on market and IOC order pushes even though
+    ``info.qty`` carries the size; limit orders populate ``amount`` normally.
+    Normalizing once keeps every downstream read consistent.
+    """
+    if entry.get("amount") is not None:
+        return entry
+    info = entry.get("info")
+    qty = info.get("qty") if isinstance(info, Mapping) else None
+    if qty is None:
+        return entry
+    merged = dict(entry)
+    merged["amount"] = qty
+    return merged
 
 
 def _open_order_type(raw_type: object, *, stop_price: Decimal | None) -> OrderType:

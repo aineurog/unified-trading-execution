@@ -41,6 +41,7 @@ _UUID_DASHED = re.compile(
 )
 _UUID_PLAIN = re.compile(r"^[0-9a-fA-F]{32}$")
 _OKX_HEX = re.compile(r"^[0-9a-fA-F]{32}$")
+_BITGET_HEX = re.compile(r"^[0-9a-fA-F]{32}$")
 _KRAKEN_FREE_TEXT = re.compile(r"^[A-Za-z0-9._:-]{1,18}$")
 
 _KRAKEN_TIME_IN_FORCE: dict[OrderType, frozenset[TimeInForce]] = {
@@ -53,6 +54,16 @@ _KRAKEN_TIME_IN_FORCE: dict[OrderType, frozenset[TimeInForce]] = {
 # OKX trigger orders ignore time in force: CCXT overrides ordType to ``trigger``
 # before the ioc/fok branch can reach the wire, so only GTC is honest there.
 _OKX_TIME_IN_FORCE: dict[OrderType, frozenset[TimeInForce]] = {
+    OrderType.MARKET: frozenset({TimeInForce.GTC}),
+    OrderType.STOP: frozenset({TimeInForce.GTC}),
+    OrderType.LIMIT: frozenset({TimeInForce.GTC, TimeInForce.IOC, TimeInForce.FOK}),
+    OrderType.STOP_LIMIT: frozenset({TimeInForce.GTC}),
+}
+
+# Bitget plan orders carry no time in force of their own; the triggered child
+# order executes with the plan's execution type, so only GTC is honest for
+# stops. Regular orders map time in force to the venue ``force`` field.
+_BITGET_TIME_IN_FORCE: dict[OrderType, frozenset[TimeInForce]] = {
     OrderType.MARKET: frozenset({TimeInForce.GTC}),
     OrderType.STOP: frozenset({TimeInForce.GTC}),
     OrderType.LIMIT: frozenset({TimeInForce.GTC, TimeInForce.IOC, TimeInForce.FOK}),
@@ -91,6 +102,29 @@ _UNIFIED_STATUS: dict[str, OrderStatus] = {
     "cancelled": OrderStatus.CANCELLED,
     "expired": OrderStatus.EXPIRED,
     "rejected": OrderStatus.REJECTED,
+}
+
+# Bitget collapses every partial fill into unified ``open`` just like OKX, so
+# the venue's own status field is read first. ``not_trigger`` is a live plan
+# order waiting for its trigger; ``triggered`` means the plan fired and its
+# child order owns the execution from there.
+_BITGET_STATUS: dict[str, OrderStatus] = {
+    "live": OrderStatus.OPEN,
+    "new": OrderStatus.OPEN,
+    "init": OrderStatus.OPEN,
+    "not_trigger": OrderStatus.OPEN,
+    "partial_fill": OrderStatus.PARTIALLY_FILLED,
+    "partially_fill": OrderStatus.PARTIALLY_FILLED,
+    "partially_filled": OrderStatus.PARTIALLY_FILLED,
+    "triggered": OrderStatus.FILLED,
+    "full_fill": OrderStatus.FILLED,
+    "filled": OrderStatus.FILLED,
+    "executed": OrderStatus.FILLED,
+    "fail_trigger": OrderStatus.REJECTED,
+    "fail_execute": OrderStatus.REJECTED,
+    "cancel": OrderStatus.CANCELLED,
+    "cancelled": OrderStatus.CANCELLED,
+    "canceled": OrderStatus.CANCELLED,
 }
 
 
@@ -150,12 +184,41 @@ def from_okx_client_order_id(candidate: str) -> str:
     return candidate
 
 
+def to_bitget_client_order_id(client_order_id: str) -> str:
+    """Return a Bitget accepted ``clientOid`` for a unified client order ID.
+
+    Bitget caps ``clientOid`` at 32 characters, so a dashed UUID is sent
+    without its dashes. Free text is rejected rather than truncated, because
+    truncation would break the round trip on restart.
+    """
+    if _UUID_DASHED.fullmatch(client_order_id) or _BITGET_HEX.fullmatch(client_order_id):
+        return client_order_id.replace("-", "").lower()
+    raise InvalidOrderError(
+        "Bitget client_order_id must be a UUID; Bitget accepts at most 32 "
+        "alphanumeric characters and the adapter never truncates an identifier"
+    )
+
+
+def from_bitget_client_order_id(candidate: str) -> str:
+    """Return the unified form of a Bitget client order ID.
+
+    A 32 character value is rewritten as the dashed UUID the core issued, so a
+    venue echo joins back to the stored record. Anything else is left verbatim.
+    """
+    if _BITGET_HEX.fullmatch(candidate):
+        text = candidate.lower()
+        return f"{text[0:8]}-{text[8:12]}-{text[12:16]}-{text[16:20]}-{text[20:32]}"
+    return candidate
+
+
 def to_venue_client_order_id(exchange_id: str, client_order_id: str) -> str:
     """Return the client order ID shape the profile's venue accepts."""
     if exchange_id == "kraken":
         return to_kraken_client_order_id(client_order_id)
     if exchange_id == "okx":
         return to_okx_client_order_id(client_order_id)
+    if exchange_id == "bitget":
+        return to_bitget_client_order_id(client_order_id)
     raise UnsupportedProfileError(
         f"CCXT client order ID mapping is not certified for {exchange_id!r}"
     )
@@ -173,6 +236,16 @@ def entry_client_order_id(
     Every OKX identifier is normalized back to the dashed UUID core issued.
     """
     info = entry.get("info")
+    candidate = entry.get("clientOrderId")
+    if exchange_id == "bitget":
+        if isinstance(candidate, str) and candidate.strip():
+            return from_bitget_client_order_id(candidate)
+        if isinstance(info, Mapping):
+            raw_id = info.get("clientOid")
+            if isinstance(raw_id, str) and raw_id.strip():
+                return from_bitget_client_order_id(raw_id)
+        return None
+
     if exchange_id == "okx":
         if isinstance(info, Mapping):
             algo_id = info.get("algoClOrdId")
@@ -187,7 +260,6 @@ def entry_client_order_id(
                 return from_okx_client_order_id(ordered_id)
         return None
 
-    candidate = entry.get("clientOrderId")
     if isinstance(candidate, str) and candidate.strip():
         return candidate
     if isinstance(info, Mapping):
@@ -209,7 +281,7 @@ def is_same_client_order_id(
     """
     if not isinstance(candidate, str):
         return False
-    if exchange_id == "okx":
+    if exchange_id in ("okx", "bitget"):
         return _okx_id_key(candidate) == _okx_id_key(expected)
     if candidate == expected:
         return True
@@ -244,6 +316,14 @@ def build_order_request(
     _require_supported_profile(exchange_id, market_type, subtype)
     if exchange_id == "okx":
         return _build_okx_request(
+            order,
+            symbol=symbol,
+            amount=amount,
+            price=price,
+            stop_price=stop_price,
+        )
+    if exchange_id == "bitget":
+        return _build_bitget_request(
             order,
             symbol=symbol,
             amount=amount,
@@ -379,6 +459,68 @@ def _build_okx_request(
     )
 
 
+def _build_bitget_request(
+    order: UnifiedOrder,
+    *,
+    symbol: str,
+    amount: str,
+    price: str | None,
+    stop_price: str | None,
+) -> CcxtOrderRequest:
+    client_order_id = order.client_order_id
+    if client_order_id is None:
+        raise InvalidOrderError("Core must assign client_order_id before CCXT order placement")
+    if order.position_id is not None:
+        raise UnsupportedOrderTypeError(
+            "Bitget linear swap order placement cannot target a position_id; "
+            "the profile is certified for net position mode"
+        )
+    if order.take_profit is not None or order.stop_loss is not None:
+        raise UnsupportedOrderTypeError(
+            "Bitget order level take_profit/stop_loss attachments are not certified"
+        )
+
+    supported = _BITGET_TIME_IN_FORCE[order.order_type]
+    if order.time_in_force not in supported:
+        raise UnsupportedOrderTypeError(
+            f"Bitget linear swap {order.order_type.value} orders do not support "
+            f"time_in_force={order.time_in_force.value}"
+        )
+
+    venue_id = to_bitget_client_order_id(client_order_id)
+    trigger = order.order_type in (OrderType.STOP, OrderType.STOP_LIMIT)
+    params: dict[str, object] = {"clientOrderId": venue_id}
+    if trigger:
+        if stop_price is None:
+            raise InvalidOrderError("stop_price is required for stop orders")
+        # CCXT routes any triggerPrice to the mix place-plan-order endpoint as
+        # a normal_plan; the unified clientOrderId is forwarded as clientOid.
+        params["triggerPrice"] = stop_price
+        params["triggerType"] = "mark_price"
+    elif order.time_in_force is not TimeInForce.GTC:
+        params["timeInForce"] = order.time_in_force.value
+    if order.reduce_only:
+        params["reduceOnly"] = True
+
+    if order.order_type in (OrderType.MARKET, OrderType.STOP):
+        ccxt_type = "market"
+        ccxt_price = None
+    else:
+        if price is None:
+            raise InvalidOrderError("price is required for limit orders")
+        ccxt_type = "limit"
+        ccxt_price = price
+
+    return CcxtOrderRequest(
+        symbol=symbol,
+        order_type=ccxt_type,
+        side="buy" if order.side is OrderSide.BUY else "sell",
+        amount=amount,
+        price=ccxt_price,
+        params=params,
+    )
+
+
 def parse_order_result(
     entry: Mapping[str, object],
     *,
@@ -410,6 +552,8 @@ def parse_order_result(
 
     filled_quantity = _non_negative_decimal(entry.get("filled"), field="filled", default=Decimal(0))
     average_fill_price = _optional_positive_decimal(entry.get("average"), field="average")
+    if average_fill_price is None and exchange_id == "bitget":
+        average_fill_price = _bitget_average_price(entry)
     if average_fill_price is None and filled_quantity > 0:
         cost = _optional_positive_decimal(entry.get("cost"), field="cost")
         if cost is not None:
@@ -447,6 +591,11 @@ def map_order_status(
             raw_state = info.get("state")
             if raw_state is not None and raw_state != "":
                 return _map_status_text(raw_state, _OKX_STATUS, source="OKX")
+        elif exchange_id == "bitget":
+            for key in ("status", "state", "orderStatus", "planStatus"):
+                raw_status = info.get(key)
+                if raw_status is not None and raw_status != "":
+                    return _map_status_text(raw_status, _BITGET_STATUS, source="Bitget")
         else:
             raw_status = info.get("status")
             if raw_status is not None:
@@ -479,9 +628,12 @@ def _require_supported_profile(
         return
     if exchange_id == "okx" and market_type is CcxtMarketType.SWAP and subtype == "linear":
         return
+    if exchange_id == "bitget" and market_type is CcxtMarketType.SWAP and subtype == "linear":
+        return
     raise UnsupportedProfileError(
-        "CCXT order mapping is certified only for Kraken spot and OKX linear swaps; "
-        f"refusing {exchange_id!r} {market_type.value} subtype {subtype!r}"
+        "CCXT order mapping is certified only for Kraken spot, OKX linear swaps, "
+        f"and Bitget linear swaps; refusing {exchange_id!r} {market_type.value} "
+        f"subtype {subtype!r}"
     )
 
 
@@ -500,6 +652,28 @@ def _non_negative_decimal(value: object, *, field: str, default: Decimal) -> Dec
 def _optional_positive_decimal(value: object, *, field: str) -> Decimal | None:
     parsed = _non_negative_decimal(value, field=field, default=Decimal(0))
     return parsed if parsed > 0 else None
+
+
+def _bitget_average_price(entry: Mapping[str, object]) -> Decimal | None:
+    """Return the average fill price from Bitget's raw order fields.
+
+    ccxt reads ``priceAvg``, but mix order payloads carry ``avgPrice`` and the
+    executed notional split across ``cumExecValue``/``cumExecQty``; plan order
+    payloads use the same fields. ``avgPrice`` is ``"0"`` until fills land, so
+    non positive values fall through to the notional ratio.
+    """
+    info = entry.get("info")
+    if not isinstance(info, Mapping):
+        return None
+    for key in ("avgPrice", "priceAvg", "dealAvgPrice"):
+        price = _optional_positive_decimal(info.get(key), field=key)
+        if price is not None:
+            return price
+    value = _optional_positive_decimal(info.get("cumExecValue"), field="cumExecValue")
+    quantity = _non_negative_decimal(info.get("cumExecQty"), field="cumExecQty", default=Decimal(0))
+    if value is not None and quantity > 0:
+        return value / quantity
+    return None
 
 
 def _timestamp(value: object) -> datetime | None:

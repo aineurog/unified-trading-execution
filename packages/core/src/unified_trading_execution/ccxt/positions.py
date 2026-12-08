@@ -5,12 +5,16 @@ CCXT returns floats; every number crosses this boundary through the string based
 hedged account that reports two legs for one symbol yields two positions, and
 they are never combined. A missing venue position id stays ``None`` rather than
 being synthesized from symbol and side, because symbol and side alone do not
-identify a position lifetime and must never unlock trailing.
+identify a position lifetime and must never unlock trailing. The documented
+exception is Bitget UTA, whose payloads carry no position id at all: the adapter
+derives one qualified by the venue-reported open time instead
+(:func:`bitget_position_leg_id`).
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -118,6 +122,71 @@ def parse_position(
         position_id=position_id,
         opened_at=opened_at,
     )
+
+
+def bitget_position_leg_id(entry: Mapping[str, object]) -> str | None:
+    """Return the derived leg id for a Bitget UTA position entry, or ``None``.
+
+    UTA position payloads carry no venue position id; the venue identifies a
+    leg by symbol, position side and open time — the same ``holdSide`` key
+    ``place-pos-tpsl`` uses. The id is ``{symbol}:{side}:{createdTime ms}`` and
+    the venue-reported open time keeps it unique per position lifetime, so
+    closing and reopening the same side yields a different id.
+    """
+    symbol = entry.get("symbol")
+    side = entry.get("side")
+    created = _bitget_created_time_ms(entry)
+    if (
+        not isinstance(symbol, str)
+        or not symbol.strip()
+        or side not in ("long", "short")
+        or created is None
+    ):
+        return None
+    return f"{symbol}:{side}:{created}"
+
+
+def apply_bitget_position_identity(position: Position, entry: Mapping[str, object]) -> Position:
+    """Return *position* with Bitget UTA identity fields filled in.
+
+    Fills ``position_id`` from :func:`bitget_position_leg_id` when the venue
+    reported none, and replaces ``opened_at`` with the venue ``createdTime``:
+    ccxt maps the UTA ``timestamp`` to ``updatedTime``, which drifts on every
+    update and cannot identify when the leg opened.
+    """
+    position_id = position.position_id
+    if position_id is None:
+        position_id = bitget_position_leg_id(entry)
+    opened_at = _bitget_opened_at(entry) or position.opened_at
+    if position_id == position.position_id and opened_at == position.opened_at:
+        return position
+    return replace(position, position_id=position_id, opened_at=opened_at)
+
+
+def _bitget_created_time_ms(entry: Mapping[str, object]) -> int | None:
+    info = entry.get("info")
+    if not isinstance(info, Mapping):
+        return None
+    created = info.get("createdTime")
+    if created is None or created == "" or isinstance(created, bool):
+        return None
+    if not isinstance(created, (int, float, str)):
+        return None
+    try:
+        milliseconds = int(created)
+    except (TypeError, ValueError):
+        return None
+    return milliseconds if milliseconds > 0 else None
+
+
+def _bitget_opened_at(entry: Mapping[str, object]) -> datetime | None:
+    created = _bitget_created_time_ms(entry)
+    if created is None:
+        return None
+    try:
+        return datetime.fromtimestamp(created / 1000, tz=UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _signed_quantity(contracts: Decimal, side: object) -> Decimal:
