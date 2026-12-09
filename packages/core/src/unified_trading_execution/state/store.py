@@ -107,7 +107,7 @@ def _serialise_instrument(i: Instrument) -> dict[str, Any]:
         "expiry": i.expiry.isoformat() if i.expiry else None,
         "strike": str(i.strike) if i.strike is not None else None,
         "option_right": i.option_right.value if i.option_right else None,
-        "multiplier": i.multiplier,
+        "multiplier": format(i.multiplier, "f") if i.multiplier is not None else None,
         "platform_symbol": i.platform_symbol,
     }
 
@@ -122,7 +122,7 @@ def _deserialise_instrument(d: dict[str, Any]) -> Instrument:
         expiry=datetime.strptime(d["expiry"], "%Y-%m-%d").date() if d.get("expiry") else None,
         strike=Decimal(d["strike"]) if d.get("strike") else None,
         option_right=OptionRight(d["option_right"]) if d.get("option_right") else None,
-        multiplier=d.get("multiplier"),
+        multiplier=Decimal(str(d["multiplier"])) if d.get("multiplier") is not None else None,
         platform_symbol=d.get("platform_symbol"),
     )
 

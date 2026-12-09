@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime
+from decimal import Decimal
 
 import pytest
 
@@ -255,13 +256,20 @@ class TestFromBinanceSymbol:
         [
             {k: v for k, v in COIN_M_ENTRY.items() if k != "contractSize"},
             {**COIN_M_ENTRY, "contractSize": 0},
-            {**COIN_M_ENTRY, "contractSize": "100.5"},
+            {**COIN_M_ENTRY, "contractSize": "abc"},
         ],
-        ids=("missing", "non-positive", "non-integral"),
+        ids=("missing", "non-positive", "non-numeric"),
     )
     def test_rejects_invalid_coin_m_contract_size(self, entry: dict[str, object]) -> None:
         with pytest.raises(InvalidSymbolError, match="contractSize"):
             from_binance_symbol(entry, BinanceProduct.COIN_M)
+
+    def test_keeps_fractional_coin_m_contract_size_exact(self) -> None:
+        entry = {**COIN_M_ENTRY, "contractSize": "100.5"}
+
+        instrument = from_binance_symbol(entry, BinanceProduct.COIN_M)
+
+        assert instrument.multiplier == Decimal("100.5")
 
     def test_maps_delivery_contract_with_space_separated_status(self) -> None:
         delivery = {

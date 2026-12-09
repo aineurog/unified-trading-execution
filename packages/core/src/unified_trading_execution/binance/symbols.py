@@ -133,7 +133,7 @@ def from_binance_symbol(entry: _Metadata, product: BinanceProduct) -> Instrument
                 f"expected quote asset {quote!r}"
             )
         # fapi exchange info omits contractSize; linear contracts are sized at 1.
-        multiplier = 1
+        multiplier = Decimal(1)
     else:
         if quote != "USD" or margin_asset != base:
             raise InvalidSymbolError(
@@ -288,17 +288,17 @@ def _delivery_date(entry: _Metadata, symbol: str) -> date:
         ) from exc
 
 
-def _contract_size(entry: _Metadata, symbol: str) -> int:
+def _contract_size(entry: _Metadata, symbol: str) -> Decimal:
     raw_value = entry.get("contractSize")
     if isinstance(raw_value, bool) or not isinstance(raw_value, (int, str)):
         raise InvalidSymbolError(f"Binance COIN-M symbol {symbol} has invalid contractSize")
     try:
-        value = int(raw_value)
-    except ValueError as exc:
+        value = Decimal(str(raw_value))
+    except InvalidOperation as exc:
         raise InvalidSymbolError(
             f"Binance COIN-M symbol {symbol} has invalid contractSize"
         ) from exc
-    if value <= 0:
+    if not value.is_finite() or value <= 0:
         raise InvalidSymbolError(f"Binance COIN-M symbol {symbol} has non-positive contractSize")
     return value
 

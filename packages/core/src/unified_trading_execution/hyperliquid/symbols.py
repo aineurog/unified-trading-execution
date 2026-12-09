@@ -18,6 +18,7 @@ of scope and rejected — the SDK would otherwise resolve them silently.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from decimal import Decimal
 
 from unified_trading_execution.errors import InvalidSymbolError
 from unified_trading_execution.types.enums import AssetClass
@@ -122,5 +123,5 @@ def from_hyperliquid_coin(
         expiry=None,
         strike=None,
         option_right=None,
-        multiplier=1,
+        multiplier=Decimal(1),
     )

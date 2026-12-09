@@ -25,7 +25,8 @@ Field conventions encoded here (ib_async type quirks):
 
 - ``strike`` is a ``float`` on the wire (core carries ``Decimal``);
   converted via ``str()`` to avoid binary-float artefacts.
-- ``multiplier`` is a **string** on the wire (core carries ``int``).
+- ``multiplier`` is a **string** on the wire (core carries an exact
+  ``Decimal``); integral values round-trip unchanged.
 - Expiry is ``lastTradeDateOrContractMonth`` formatted ``YYYYMMDD``
   (or ``YYYYMM`` for a contract month); inbound ``YYYYMM`` maps to the
   first of that month.
@@ -56,7 +57,7 @@ outbound instruments with the same exchange spelling they expect back
 from __future__ import annotations
 
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 
 from ib_async import CFD, Contract, Crypto, Forex, Future, Option, Stock
@@ -325,7 +326,7 @@ def _strike_as_float(instrument: Instrument) -> float:
 def _multiplier_as_str(instrument: Instrument) -> str:
     if instrument.multiplier is None:
         raise ValueError(f"Instrument {instrument.symbol!r} has no multiplier")
-    return str(instrument.multiplier)
+    return format(instrument.multiplier, "f")
 
 
 def _option_right_wire(instrument: Instrument) -> str:
@@ -354,14 +355,17 @@ def _parse_strike(raw: float) -> Decimal:
     return Decimal(str(raw))
 
 
-def _parse_multiplier(raw: str) -> int:
+def _parse_multiplier(raw: str) -> Decimal:
     text = (raw or "").strip()
     if not text:
         raise ValueError("IBKR derivative contract has no multiplier")
     try:
-        return int(text)
-    except ValueError:
-        raise ValueError(f"IBKR multiplier {raw!r} is not an integer") from None
+        value = Decimal(text)
+    except InvalidOperation:
+        raise ValueError(f"IBKR multiplier {raw!r} is not a number") from None
+    if not value.is_finite() or value <= 0:
+        raise ValueError(f"IBKR multiplier {raw!r} must be positive")
+    return value
 
 
 def _parse_expiry(raw: str) -> date:

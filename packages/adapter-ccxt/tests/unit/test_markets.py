@@ -201,11 +201,13 @@ class TestInstrumentFromMarket:
         with pytest.raises(UnsupportedProfileError, match="option"):
             instrument_from_market(spot_market(type="option"))
 
-    def test_fractional_contract_size_is_rejected(self) -> None:
-        market = dict(LINEAR_SWAP, contractSize=0.001)
+    def test_fractional_contract_size_is_kept_exact(self) -> None:
+        # Gate quotes BTC_USDT at 0.0001 base units per contract.
+        market = dict(LINEAR_SWAP, contractSize=0.0001)
 
-        with pytest.raises(PlatformError, match="integer"):
-            instrument_from_market(market)
+        instrument = instrument_from_market(market)
+
+        assert instrument.multiplier == Decimal("0.0001")
 
     def test_unknown_market_type_is_rejected(self) -> None:
         with pytest.raises(InvalidSymbolError, match="market type"):
@@ -366,6 +368,23 @@ class TestResolveMarket:
                 market_map(INVERSE_SWAP),
                 market_type=CcxtMarketType.SWAP,
             )
+
+    def test_fractional_contract_size_resolves_exactly(self) -> None:
+        market = dict(LINEAR_SWAP, contractSize=0.0001)
+        instrument = Instrument(
+            symbol="BTC",
+            asset_class=AssetClass.FUTURES,
+            quote_currency="USDT",
+            currency="USDT",
+            multiplier=Decimal("0.0001"),
+        )
+
+        resolved = resolve_market(
+            instrument,
+            market_map(market),
+            market_type=CcxtMarketType.SWAP,
+        )
+        assert resolved["symbol"] == "BTC/USDT:USDT"
 
     def test_dated_future_expiry_must_match(self) -> None:
         instrument = Instrument(

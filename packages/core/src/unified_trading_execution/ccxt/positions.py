@@ -205,7 +205,7 @@ def _require_contract_size(raw_contract_size: object, instrument: Instrument) ->
     if raw_contract_size is None or raw_contract_size == "":
         return
     contract_size = _decimal(raw_contract_size, "contractSize")
-    if contract_size != Decimal(instrument.multiplier):
+    if contract_size != instrument.multiplier:
         raise PlatformError(
             f"CCXT position contract size {contract_size} does not match instrument "
             f"multiplier {instrument.multiplier}"
