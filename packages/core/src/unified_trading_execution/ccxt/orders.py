@@ -14,6 +14,7 @@ through the centralized string based ``Decimal`` path.
 
 from __future__ import annotations
 
+import base64
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -70,6 +71,16 @@ _BITGET_TIME_IN_FORCE: dict[OrderType, frozenset[TimeInForce]] = {
     OrderType.STOP_LIMIT: frozenset({TimeInForce.GTC}),
 }
 
+# Gate trigger orders live in the ``price_orders`` space and carry no time in
+# force of their own; the spawned child executes IOC at market, so only GTC is
+# honest for stops. Regular orders map time in force to the venue ``tif``.
+_GATE_TIME_IN_FORCE: dict[OrderType, frozenset[TimeInForce]] = {
+    OrderType.MARKET: frozenset({TimeInForce.GTC}),
+    OrderType.STOP: frozenset({TimeInForce.GTC}),
+    OrderType.LIMIT: frozenset({TimeInForce.GTC, TimeInForce.IOC, TimeInForce.FOK}),
+    OrderType.STOP_LIMIT: frozenset({TimeInForce.GTC}),
+}
+
 _KRANKEN_STATUS: dict[str, OrderStatus] = {
     "pending": OrderStatus.PENDING,
     "pending_new": OrderStatus.PENDING,
@@ -102,6 +113,21 @@ _UNIFIED_STATUS: dict[str, OrderStatus] = {
     "cancelled": OrderStatus.CANCELLED,
     "expired": OrderStatus.EXPIRED,
     "rejected": OrderStatus.REJECTED,
+}
+
+# Gate reports lifecycle in ``info.finish_as``: ``_new`` while resting,
+# ``filled``/``cancelled`` for regular orders, and ``succeeded`` for a price
+# order whose trigger fired (the spawned child owns the fill from there, the
+# same terminal state Bitget reports as ``triggered``).
+_GATE_FINISH_AS: dict[str, OrderStatus] = {
+    "_new": OrderStatus.OPEN,
+    "open": OrderStatus.OPEN,
+    "filled": OrderStatus.FILLED,
+    "succeeded": OrderStatus.FILLED,
+    "cancelled": OrderStatus.CANCELLED,
+    "canceled": OrderStatus.CANCELLED,
+    "expired": OrderStatus.EXPIRED,
+    "failed": OrderStatus.REJECTED,
 }
 
 # Bitget collapses every partial fill into unified ``open`` just like OKX, so
@@ -211,6 +237,64 @@ def from_bitget_client_order_id(candidate: str) -> str:
     return candidate
 
 
+def to_gate_client_order_id(client_order_id: str) -> str:
+    """Return a Gate accepted ``text`` client order id for a unified client order ID.
+
+    Gate caps ``text`` at 28 characters and ccxt prepends ``t-`` itself, so a
+    dashed UUID is sent as ``t-`` plus the URL-safe base64 of its 16 raw bytes:
+    24 characters inside the venue charset, and reversible so a venue echo
+    joins back to the stored record after a restart.
+    """
+    if _UUID_DASHED.fullmatch(client_order_id) or _UUID_PLAIN.fullmatch(client_order_id):
+        raw = client_order_id.replace("-", "")
+        encoded = base64.urlsafe_b64encode(bytes.fromhex(raw)).decode("ascii").rstrip("=")
+        return f"t-{encoded}"
+    raise InvalidOrderError(
+        "Gate client_order_id must be a UUID; Gate ``text`` accepts at most 28 "
+        "characters and the adapter never truncates an identifier"
+    )
+
+
+def from_gate_client_order_id(candidate: str) -> str:
+    """Return the unified form of a Gate ``text`` client order id.
+
+    Only ``t-`` prefixed values are considered: a body that decodes to exactly
+    16 bytes is rewritten as the dashed UUID core issued, anything else is
+    returned verbatim so foreign texts stay visible instead of being guessed.
+    """
+    text = candidate.strip()
+    if not text.startswith("t-"):
+        return candidate
+    decoded = _decode_gate_client_order_id(text[2:])
+    return decoded if decoded is not None else candidate
+
+
+def _decode_gate_client_order_id(body: str) -> str | None:
+    if not body:
+        return None
+    padded = body + "=" * (-len(body) % 4)
+    try:
+        raw = base64.b64decode(padded.encode("ascii"), altchars=b"-_", validate=True)
+    except (ValueError, UnicodeEncodeError):
+        return None
+    if len(raw) != 16:
+        return None
+    hexed = raw.hex()
+    return f"{hexed[0:8]}-{hexed[8:12]}-{hexed[12:16]}-{hexed[16:20]}-{hexed[20:32]}"
+
+
+def _gate_id_key(value: str) -> str:
+    """Canonical key for comparing a Gate venue id with a unified client id."""
+    if value.startswith("t-"):
+        decoded = _decode_gate_client_order_id(value[2:])
+        if decoded is not None:
+            return decoded.replace("-", "").lower()
+        return value
+    if _UUID_DASHED.fullmatch(value) or _UUID_PLAIN.fullmatch(value):
+        return value.replace("-", "").lower()
+    return value
+
+
 def to_venue_client_order_id(exchange_id: str, client_order_id: str) -> str:
     """Return the client order ID shape the profile's venue accepts."""
     if exchange_id == "kraken":
@@ -219,6 +303,8 @@ def to_venue_client_order_id(exchange_id: str, client_order_id: str) -> str:
         return to_okx_client_order_id(client_order_id)
     if exchange_id == "bitget":
         return to_bitget_client_order_id(client_order_id)
+    if exchange_id == "gate":
+        return to_gate_client_order_id(client_order_id)
     raise UnsupportedProfileError(
         f"CCXT client order ID mapping is not certified for {exchange_id!r}"
     )
@@ -260,6 +346,25 @@ def entry_client_order_id(
                 return from_okx_client_order_id(ordered_id)
         return None
 
+    if exchange_id == "gate":
+        # Gate ``text`` values without the ``t-`` prefix are venue generated
+        # (``api``, ``web``), not client ids, so they resolve to no id and the
+        # caller falls back to a namespaced venue key.
+        candidate = entry.get("clientOrderId")
+        if isinstance(candidate, str) and candidate.strip().startswith("t-"):
+            return from_gate_client_order_id(candidate.strip())
+        info = entry.get("info")
+        if isinstance(info, Mapping):
+            initial = info.get("initial")
+            if isinstance(initial, Mapping):
+                initial_text = initial.get("text")
+                if isinstance(initial_text, str) and initial_text.strip().startswith("t-"):
+                    return from_gate_client_order_id(initial_text.strip())
+            raw_text = info.get("text")
+            if isinstance(raw_text, str) and raw_text.strip().startswith("t-"):
+                return from_gate_client_order_id(raw_text.strip())
+        return None
+
     if isinstance(candidate, str) and candidate.strip():
         return candidate
     if isinstance(info, Mapping):
@@ -283,6 +388,8 @@ def is_same_client_order_id(
         return False
     if exchange_id in ("okx", "bitget"):
         return _okx_id_key(candidate) == _okx_id_key(expected)
+    if exchange_id == "gate":
+        return _gate_id_key(candidate) == _gate_id_key(expected)
     if candidate == expected:
         return True
     if _UUID_DASHED.fullmatch(candidate) or _UUID_PLAIN.fullmatch(candidate):
@@ -324,6 +431,14 @@ def build_order_request(
         )
     if exchange_id == "bitget":
         return _build_bitget_request(
+            order,
+            symbol=symbol,
+            amount=amount,
+            price=price,
+            stop_price=stop_price,
+        )
+    if exchange_id == "gate":
+        return _build_gate_request(
             order,
             symbol=symbol,
             amount=amount,
@@ -521,6 +636,68 @@ def _build_bitget_request(
     )
 
 
+def _build_gate_request(
+    order: UnifiedOrder,
+    *,
+    symbol: str,
+    amount: str,
+    price: str | None,
+    stop_price: str | None,
+) -> CcxtOrderRequest:
+    client_order_id = order.client_order_id
+    if client_order_id is None:
+        raise InvalidOrderError("Core must assign client_order_id before CCXT order placement")
+    if order.position_id is not None:
+        raise UnsupportedOrderTypeError(
+            "Gate linear swap order placement cannot target a position_id; "
+            "the profile is certified for net position mode"
+        )
+    if order.take_profit is not None or order.stop_loss is not None:
+        raise UnsupportedOrderTypeError(
+            "Gate order level take_profit/stop_loss attachments are not certified"
+        )
+
+    supported = _GATE_TIME_IN_FORCE[order.order_type]
+    if order.time_in_force not in supported:
+        raise UnsupportedOrderTypeError(
+            f"Gate linear swap {order.order_type.value} orders do not support "
+            f"time_in_force={order.time_in_force.value}"
+        )
+
+    venue_id = to_gate_client_order_id(client_order_id)
+    trigger = order.order_type in (OrderType.STOP, OrderType.STOP_LIMIT)
+    params: dict[str, object] = {"clientOrderId": venue_id}
+    if trigger:
+        if stop_price is None:
+            raise InvalidOrderError("stop_price is required for stop orders")
+        # CCXT routes triggerPrice to the futures price_orders endpoint and
+        # derives the trigger rule from the side; ``trigger=True`` is a bool the
+        # venue rejects, so it is never sent.
+        params["triggerPrice"] = stop_price
+    elif order.time_in_force is not TimeInForce.GTC:
+        params["timeInForce"] = order.time_in_force.value
+    if order.reduce_only:
+        params["reduceOnly"] = True
+
+    if order.order_type in (OrderType.MARKET, OrderType.STOP):
+        ccxt_type = "market"
+        ccxt_price = None
+    else:
+        if price is None:
+            raise InvalidOrderError("price is required for limit orders")
+        ccxt_type = "limit"
+        ccxt_price = price
+
+    return CcxtOrderRequest(
+        symbol=symbol,
+        order_type=ccxt_type,
+        side="buy" if order.side is OrderSide.BUY else "sell",
+        amount=amount,
+        price=ccxt_price,
+        params=params,
+    )
+
+
 def parse_order_result(
     entry: Mapping[str, object],
     *,
@@ -596,11 +773,40 @@ def map_order_status(
                 raw_status = info.get(key)
                 if raw_status is not None and raw_status != "":
                     return _map_status_text(raw_status, _BITGET_STATUS, source="Bitget")
+        elif exchange_id == "gate":
+            finish_as = info.get("finish_as")
+            if isinstance(finish_as, str) and finish_as.strip():
+                status = _GATE_FINISH_AS.get(finish_as.strip().lower())
+                if status is not None:
+                    return status
+            return _gate_order_status(entry)
         else:
             raw_status = info.get("status")
             if raw_status is not None:
                 return _map_status_text(raw_status, _KRANKEN_STATUS, source="venue")
     return _map_status_text(entry.get("status"), _UNIFIED_STATUS, source="CCXT")
+
+
+def _gate_order_status(entry: Mapping[str, object]) -> OrderStatus:
+    """Map a Gate order through its unified status, deriving partial fills.
+
+    ``info.status`` only says ``open``/``finished`` and ``finish_as`` is absent
+    on some payloads, so the unified field is authoritative here. A resting
+    order with a partial fill reports ``open`` on Gate; the fill quantities
+    upgrade it to ``PARTIALLY_FILLED``.
+    """
+    raw_status = entry.get("status")
+    if not isinstance(raw_status, str) or not raw_status.strip():
+        return OrderStatus.PENDING
+    status = _UNIFIED_STATUS.get(raw_status.strip().lower())
+    if status is None:
+        raise PlatformError(f"Unknown Gate order status {raw_status!r}")
+    if status is OrderStatus.OPEN:
+        filled = _non_negative_decimal(entry.get("filled"), field="filled", default=Decimal(0))
+        amount = _non_negative_decimal(entry.get("amount"), field="amount", default=Decimal(0))
+        if amount > 0 and 0 < filled < amount:
+            return OrderStatus.PARTIALLY_FILLED
+    return status
 
 
 def _map_status_text(
@@ -630,10 +836,12 @@ def _require_supported_profile(
         return
     if exchange_id == "bitget" and market_type is CcxtMarketType.SWAP and subtype == "linear":
         return
+    if exchange_id == "gate" and market_type is CcxtMarketType.SWAP and subtype == "linear":
+        return
     raise UnsupportedProfileError(
         "CCXT order mapping is certified only for Kraken spot, OKX linear swaps, "
-        f"and Bitget linear swaps; refusing {exchange_id!r} {market_type.value} "
-        f"subtype {subtype!r}"
+        f"Bitget linear swaps, and Gate linear swaps; refusing {exchange_id!r} "
+        f"{market_type.value} subtype {subtype!r}"
     )
 
 

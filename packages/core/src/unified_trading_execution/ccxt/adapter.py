@@ -270,6 +270,14 @@ class CcxtAdapter(Adapter):
             self._order_hints.clear()
             self._stream_order_ids.clear()
             self._publish_connection_state(True)
+            if self._profile.certifies(ProfileCapability.STREAMS):
+                try:
+                    await self._behavior.prepare_streams(client)
+                except Exception:
+                    logger.exception(
+                        "CCXT %s stream preparation failed; channels will retry",
+                        self._config.exchange_id,
+                    )
             await self._start_streams(client)
 
     async def disconnect(self) -> None:
