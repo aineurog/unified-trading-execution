@@ -1390,12 +1390,76 @@ class TestMigration013MultiplierText:
                 "INSERT INTO schema_version (version, applied_at) VALUES (12, ?)",
                 (NOW.isoformat(),),
             )
+            now = NOW.isoformat()
             conn.execute(
                 """INSERT INTO positions
                    (symbol, quote_currency, asset_class, multiplier, position_id,
                     quantity, average_entry_price, updated_at)
-                   VALUES ('BTC', 'USDT', 'FUTURES', 100, 'p1', '2', '50000', ?)""",
-                (NOW.isoformat(),),
+                   VALUES ('BTC', 'USDT', 'FUTURES', 1, 'p1', '2', '50000', ?)""",
+                (now,),
+            )
+            conn.execute(
+                """INSERT INTO orders
+                   (client_order_id, symbol, quote_currency, asset_class, multiplier,
+                    order_type, side, quantity, time_in_force, reduce_only, status,
+                    filled_quantity, correlation_id, created_at, updated_at)
+                   VALUES ('o1', 'BTC', 'USDT', 'FUTURES', 10, 'LIMIT', 'BUY', '1',
+                           'GTC', 0, 'OPEN', '0', 'c1', ?, ?)""",
+                (now, now),
+            )
+            conn.execute(
+                """INSERT INTO fills
+                   (client_order_id, platform_fill_id, symbol, quote_currency,
+                    asset_class, multiplier, fill_quantity, fill_price,
+                    fill_timestamp, correlation_id)
+                   VALUES ('o1', 'f1', 'BTC', 'USDT', 'FUTURES', 25, '1', '50000',
+                           ?, 'c1')""",
+                (now,),
+            )
+            conn.execute(
+                """INSERT INTO order_history
+                   (client_order_id, symbol, quote_currency, asset_class, multiplier,
+                    order_type, side, quantity, time_in_force, reduce_only, status,
+                    filled_quantity, correlation_id, created_at, updated_at,
+                    recorded_at)
+                   VALUES ('o1', 'BTC', 'USDT', 'FUTURES', 50, 'LIMIT', 'BUY', '1',
+                           'GTC', 0, 'OPEN', '0', 'c1', ?, ?, ?)""",
+                (now, now, now),
+            )
+            conn.execute(
+                """INSERT INTO halt_events
+                   (event_id, timestamp, adapter_name, account_id, action, scope,
+                    reason, detail, multiplier)
+                   VALUES ('e1', ?, 'adapter', 'acct', 'HALT', 'instrument',
+                           'reason', 'detail', 5)""",
+                (now,),
+            )
+            conn.execute(
+                """INSERT INTO halts
+                   (scope, symbol, asset_class, multiplier, reason, detail,
+                    entered_at)
+                   VALUES ('instrument', 'BTC', 'FUTURES', 3, 'reason', 'detail',
+                           ?)""",
+                (now,),
+            )
+            conn.execute(
+                """INSERT INTO trailing_states
+                   (trailing_id, symbol, asset_class, multiplier, position_id, side,
+                    mode, phase, offset_type, "offset", activation, entry_price,
+                    quantity, activated, created_at, updated_at)
+                   VALUES ('t1', 'BTC', 'FUTURES', 7, 'p1', 'long', 'synthetic',
+                           'armed', 'percent', '2', 'on_attach', '50000', '1', 1,
+                           ?, ?)""",
+                (now, now),
+            )
+            conn.execute(
+                """INSERT INTO order_submission_intents
+                   (client_order_id, correlation_id, symbol, quote_currency,
+                    asset_class, multiplier, order_type, side, quantity,
+                    time_in_force, reduce_only, state, submitted_at, updated_at)
+                   VALUES ('o2', 'c2', 'BTC', 'USDT', 'FUTURES', 9, 'LIMIT',
+                           'BUY', '1', 'GTC', 0, 'PENDING', ?, ?)""",
+                (now, now),
             )
             conn.commit()
         finally:
@@ -1404,15 +1468,24 @@ class TestMigration013MultiplierText:
         s = SQLiteStateStore(str(db_path))
         await s.initialize()
         try:
-            cursor = await s.conn.execute(
-                "SELECT typeof(multiplier), multiplier, quantity "
-                "FROM positions WHERE position_id='p1'"
-            )
-            row = await cursor.fetchone()
-            assert row is not None
-            assert row[0] == "text"
-            assert row[1] == "100"
-            assert row[2] == "2"
+            expected = {
+                "positions": "1",
+                "orders": "10",
+                "fills": "25",
+                "order_history": "50",
+                "halt_events": "5",
+                "halts": "3",
+                "trailing_states": "7",
+                "order_submission_intents": "9",
+            }
+            for table, value in expected.items():
+                cursor = await s.conn.execute(
+                    f"SELECT typeof(multiplier), multiplier FROM {table}"
+                )
+                rows = await cursor.fetchall()
+                assert len(rows) == 1, table
+                assert rows[0][0] == "text", table
+                assert rows[0][1] == value, table
         finally:
             await s.close()
 

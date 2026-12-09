@@ -218,6 +218,23 @@ def test_contract_size_mismatch_is_rejected() -> None:
         )
 
 
+def test_fractional_contract_size_matches_exactly() -> None:
+    instrument = Instrument(
+        symbol="BTC",
+        quote_currency="USDT",
+        asset_class=AssetClass.FUTURES,
+        currency="USDT",
+        multiplier=Decimal("0.0001"),
+        platform_symbol="BTC/USDT:USDT",
+    )
+
+    position = parse_position(
+        position_entry(contractSize=0.0001), instrument=instrument, fallback_time=NOW
+    )
+
+    assert position.quantity == Decimal("2")
+
+
 def test_contract_size_is_ignored_for_spot() -> None:
     position = parse_position(
         position_entry(contracts="1", contractSize="100", side="long"),
