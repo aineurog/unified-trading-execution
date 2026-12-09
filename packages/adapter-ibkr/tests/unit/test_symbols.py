@@ -106,6 +106,20 @@ class TestToIBKRContract:
         assert contract.currency == "USD"
         assert contract.exchange == "GLOBEX"
 
+    def test_fractional_multiplier_is_formatted_without_exponent(self) -> None:
+        instrument = Instrument(
+            symbol="BTC",
+            asset_class=AssetClass.FUTURES,
+            currency="USD",
+            expiry=date(2026, 9, 18),
+            multiplier=Decimal("0.01"),
+            exchange="GLOBEX",
+        )
+
+        contract = to_ibkr_contract(instrument)
+
+        assert contract.multiplier == "0.01"
+
     def test_futures_without_venue_raises(self) -> None:
         """FUTURES with no venue fails loud instead of sending SMART to TWS."""
         from unified_trading_execution.ibkr.config import IBKRConfig
@@ -241,8 +255,15 @@ class TestFromIBKRContract:
         assert instrument.asset_class is AssetClass.FUTURES
         assert instrument.symbol == "ES"
         assert instrument.currency == "USD"
-        assert instrument.multiplier == 50
+        assert instrument.multiplier == Decimal("50")
         assert instrument.quote_currency is None
+
+    def test_parses_fractional_multiplier_exactly(self) -> None:
+        contract = Future("BTC", "20260918", "GLOBEX", multiplier="0.01", currency="USD")
+
+        instrument = from_ibkr_contract(contract)
+
+        assert instrument.multiplier == Decimal("0.01")
 
     def test_local_symbol_preserved_as_platform_symbol(self) -> None:
         """Non-empty localSymbol round-trips into platform_symbol."""

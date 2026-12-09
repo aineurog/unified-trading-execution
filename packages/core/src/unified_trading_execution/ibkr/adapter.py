@@ -290,7 +290,7 @@ def _entry_price(avg_cost: Decimal, instrument: Instrument) -> Decimal:
     (stocks, FX, spot, CFDs) pass through untouched.
     """
     if instrument.multiplier:
-        return avg_cost / Decimal(instrument.multiplier)
+        return avg_cost / instrument.multiplier
     return avg_cost
 
 

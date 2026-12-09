@@ -78,6 +78,12 @@ versioning once it reaches a stable API.
 
 ### Changed
 
+- The instrument multiplier is now an exact `Decimal` instead of an `int`.
+  Integral values are unchanged, and a venue whose contract size is fractional,
+  such as a Gate perpetual at `0.0001`, now maps instead of being skipped.
+  Persisted multiplier columns are rebuilt as text in migration 013 so existing
+  databases upgrade losslessly. Binance, Bybit, Hyperliquid, IBKR, MT5, and
+  cTrader behavior is unchanged.
 - The CCXT adapter now keeps each venue's divergences in one behavior module
   under `unified_trading_execution/ccxt/venues/`, resolved from a static map
   when the adapter is built. The generic mechanics stay in the adapter and the
@@ -98,6 +104,9 @@ versioning once it reaches a stable API.
 
 ### Fixed
 
+- State store migration files now ship inside the wheel. The SQL files were
+  omitted from the built package, so a wheel install had no schema to
+  initialize.
 - OKX protective order replacement now tolerates venue listing lag. A cancelled
   algo order can linger in the pending listing for a couple of seconds, which
   previously tripped the cancel confirmation and left the position without

@@ -9,8 +9,8 @@ market, builds an :class:`Instrument` from a market, and maps trading rules to
 Precision is interpreted through the exchange wide ``precisionMode``. A tick
 size and a number of decimal places mean different things, so the mode is never
 guessed. Significant digit precision cannot be turned into a fixed step and is
-rejected rather than approximated. Fractional contract sizes cannot be
-represented by the integer UTE multiplier and are rejected for the same reason.
+rejected rather than approximated. A contract size, integral or fractional, is
+carried as an exact ``Decimal`` multiplier.
 """
 
 from __future__ import annotations
@@ -268,7 +268,7 @@ def _matches_market(
         size = as_decimal(raw_size, field="contractSize")
     except ValueError:
         return False
-    return size == Decimal(instrument.multiplier)
+    return size == instrument.multiplier
 
 
 def _precision_step(
@@ -323,7 +323,7 @@ def _bound(
     return parsed
 
 
-def _contract_size(market: Mapping[str, object], label: str) -> int:
+def _contract_size(market: Mapping[str, object], label: str) -> Decimal:
     raw_size = market.get("contractSize")
     if raw_size is None:
         raise PlatformError(f"CCXT market has no contractSize: {label}")
@@ -333,11 +333,7 @@ def _contract_size(market: Mapping[str, object], label: str) -> int:
         raise PlatformError(f"CCXT contractSize is invalid for {label}") from exc
     if size <= 0:
         raise PlatformError(f"CCXT contractSize must be positive for {label}")
-    if size != size.to_integral_value():
-        raise PlatformError(
-            f"CCXT contractSize {size} cannot be represented as an integer multiplier: {label}"
-        )
-    return int(size)
+    return size
 
 
 def _expiry_date(market: Mapping[str, object], label: str) -> date:

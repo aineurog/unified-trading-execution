@@ -460,9 +460,9 @@ directly.
 
 `reduce_only` is forwarded as `reduceOnly`. Trigger orders route through the
 algo endpoint, where time in force is ignored, so only `GTC` is accepted for
-them. OKX reports instruments by contract value; only instruments with an
-integer `ctVal` are representable, because the UTE multiplier is an integer. A
-fractional contract size is skipped and logged.
+them. Instruments are reported by contract value, and the exact `ctVal` is
+carried as the instrument multiplier. Integral and fractional contract sizes
+both map; no market is skipped because its size is not a whole number.
 
 ### Rejected order features
 
@@ -684,8 +684,6 @@ truncated message cross the boundary.
 - Only Kraken spot and OKX linear swap order mapping is reviewed. Any other
   exchange or market family is rejected until its own mapping is documented and
   tested.
-- An OKX instrument whose contract value is fractional cannot be represented and
-  is skipped. This excludes many BTC and ETH contracts at the pinned release.
 - `oanda` and `polymarket` are excluded from CCXT use, and tuples already served
   by a native adapter are rejected.
 

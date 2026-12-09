@@ -393,6 +393,45 @@ def test_futures_requires_multiplier():
         )
 
 
+def test_integer_multiplier_is_normalised_to_decimal():
+    inst = make_future()
+    assert isinstance(inst.multiplier, Decimal)
+    assert inst.multiplier == Decimal("1")
+
+
+def test_fractional_multiplier_is_accepted():
+    inst = Instrument(
+        symbol="BTC",
+        quote_currency="USDT",
+        asset_class=AssetClass.FUTURES,
+        currency="USDT",
+        multiplier=Decimal("0.0001"),
+    )
+    assert inst.multiplier == Decimal("0.0001")
+
+
+def test_float_multiplier_is_rejected():
+    with pytest.raises(ValueError, match="int or Decimal"):
+        Instrument(
+            symbol="BTC",
+            quote_currency="USDT",
+            asset_class=AssetClass.FUTURES,
+            currency="USDT",
+            multiplier=0.1,  # type: ignore[arg-type]
+        )
+
+
+def test_non_positive_multiplier_is_rejected():
+    with pytest.raises(ValueError, match="positive"):
+        Instrument(
+            symbol="BTC",
+            quote_currency="USDT",
+            asset_class=AssetClass.FUTURES,
+            currency="USDT",
+            multiplier=Decimal("0"),
+        )
+
+
 def test_option_requires_multiplier():
     with pytest.raises(ValueError, match="multiplier is required"):
         Instrument(

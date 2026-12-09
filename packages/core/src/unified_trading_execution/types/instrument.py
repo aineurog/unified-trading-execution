@@ -33,7 +33,7 @@ class Instrument:
     expiry: date | None = None
     strike: Decimal | None = None
     option_right: OptionRight | None = None
-    multiplier: int | None = None
+    multiplier: Decimal | None = None
     # Venue-specific symbol string (e.g. MT5's "EURUSD.m").  Deliberately NOT
     # normalised to uppercase (venue symbols are case-sensitive) and NOT part
     # of equality/hash — spelling on one venue, not the instrument's identity.
@@ -80,6 +80,23 @@ class Instrument:
                 raise ValueError("strike is required for OPTION")
             if self.option_right is None:
                 raise ValueError("option_right is required for OPTION")
+
+        # The multiplier is an exact contract size. Integers are accepted for
+        # ergonomics and normalised, but floats never are: a binary float would
+        # seed an inexact immutable identity field.
+        if self.multiplier is not None:
+            multiplier: object = self.multiplier
+            if isinstance(multiplier, bool) or not isinstance(multiplier, (int, Decimal)):
+                raise ValueError(
+                    f"multiplier must be an int or Decimal, got {type(multiplier).__name__}"
+                )
+            if not isinstance(multiplier, Decimal):
+                multiplier = Decimal(multiplier)
+                object.__setattr__(self, "multiplier", multiplier)
+            if not multiplier.is_finite():
+                raise ValueError("multiplier must be finite")
+            if multiplier <= 0:
+                raise ValueError("multiplier must be positive")
 
         if self.asset_class in (AssetClass.FUTURES, AssetClass.OPTION):
             if self.multiplier is None:

@@ -242,7 +242,8 @@ For USDⓈ-M, `currency` equals the quote asset. For COIN-M, `currency` equals
 the base asset, which is also the margin asset, and the quote is `USD`. Dated
 contracts set `expiry`; perpetuals leave it unset. `multiplier` is required by
 the canonical type for every future, and the adapter reads the real COIN-M
-contract size from venue metadata rather than trusting the input.
+contract size from venue metadata rather than trusting the input. A fractional
+contract size is kept exactly.
 
 A supplied `platform_symbol` is authoritative and is used verbatim. That is the
 escape hatch for symbols whose canonical spelling is ambiguous, for example a

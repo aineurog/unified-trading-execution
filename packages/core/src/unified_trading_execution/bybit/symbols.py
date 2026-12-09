@@ -9,6 +9,8 @@ naming conventions into core.
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 from unified_trading_execution.errors import InvalidSymbolError
 from unified_trading_execution.types.enums import AssetClass
 from unified_trading_execution.types.instrument import Instrument
@@ -106,7 +108,7 @@ def from_bybit_symbol(
             expiry=None,
             strike=None,
             option_right=None,
-            multiplier=1,
+            multiplier=Decimal(1),
         )
 
     if asset_class == AssetClass.SPOT:

@@ -22,7 +22,7 @@ consider every field except `platform_symbol`.
 | `currency` | Contract or settlement currency. |
 | `expiry` | Futures and options only. |
 | `strike`, `option_right` | Options only. |
-| `multiplier` | Contract size, required for futures and options. |
+| `multiplier` | Contract size as an exact decimal, required for futures and options. Integral values are accepted and normalised. |
 | `platform_symbol` | Optional venue specific spelling, such as MT5's `EURUSD.m`. Used verbatim when set. |
 
 Validation happens at construction:
@@ -32,7 +32,8 @@ Validation happens at construction:
 - `quote_currency` is required for `SPOT`, `MARGIN_FX`, and perpetual `FUTURES`
   (a `FUTURES` instrument with no `expiry`).
 - `OPTION` requires `expiry`, `strike`, and `option_right`.
-- `FUTURES` and `OPTION` require `multiplier`.
+- `FUTURES` and `OPTION` require `multiplier`. It must be positive; an `int`
+  is normalised to `Decimal`, and a float is rejected so the value stays exact.
 - `str(instrument)` returns `BASE/QUOTE` only for spot, forex, and perpetual
   pairs. Other instruments raise `ValueError` if stringified.
 

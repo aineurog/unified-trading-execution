@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sqlite3
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -15,7 +16,7 @@ from unified_trading_execution.errors import StateStoreOwnershipError
 from unified_trading_execution.events import AuditEvent
 from unified_trading_execution.state.halt import HaltConfig, HaltStateMachine
 from unified_trading_execution.state.reconciliation import reconcile
-from unified_trading_execution.state.store import SQLiteStateStore
+from unified_trading_execution.state.store import MIGRATIONS_DIR, SQLiteStateStore
 from unified_trading_execution.types.enums import (
     AssetClass,
     HaltClearMode,
@@ -1354,3 +1355,90 @@ class TestMigration009GtdExpireAt:
             assert "expire_at" in await self._columns(s, "order_history")
         finally:
             await s.close()
+
+
+_MULTIPLIER_TABLES = (
+    "positions",
+    "orders",
+    "fills",
+    "order_history",
+    "halt_events",
+    "halts",
+    "trailing_states",
+    "order_submission_intents",
+)
+
+
+class TestMigration013MultiplierText:
+    @pytest.mark.asyncio
+    async def test_every_multiplier_column_is_text(self, store):
+        for table in _MULTIPLIER_TABLES:
+            cursor = await store.conn.execute(f"PRAGMA table_info({table})")
+            types = {row[1]: row[2] for row in await cursor.fetchall()}
+            assert types["multiplier"] == "TEXT", table
+
+    @pytest.mark.asyncio
+    async def test_upgrades_existing_integer_multiplier_losslessly(self, tmp_path):
+        db_path = tmp_path / "legacy.db"
+        conn = sqlite3.connect(db_path)
+        try:
+            for path in sorted(MIGRATIONS_DIR.glob("*.sql")):
+                if int(path.name.split("_")[0]) > 12:
+                    continue
+                conn.executescript(path.read_text())
+            conn.execute(
+                "INSERT INTO schema_version (version, applied_at) VALUES (12, ?)",
+                (NOW.isoformat(),),
+            )
+            conn.execute(
+                """INSERT INTO positions
+                   (symbol, quote_currency, asset_class, multiplier, position_id,
+                    quantity, average_entry_price, updated_at)
+                   VALUES ('BTC', 'USDT', 'FUTURES', 100, 'p1', '2', '50000', ?)""",
+                (NOW.isoformat(),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        s = SQLiteStateStore(str(db_path))
+        await s.initialize()
+        try:
+            cursor = await s.conn.execute(
+                "SELECT typeof(multiplier), multiplier, quantity "
+                "FROM positions WHERE position_id='p1'"
+            )
+            row = await cursor.fetchone()
+            assert row is not None
+            assert row[0] == "text"
+            assert row[1] == "100"
+            assert row[2] == "2"
+        finally:
+            await s.close()
+
+
+class TestMultiplierStorage:
+    @pytest.mark.asyncio
+    async def test_fractional_multiplier_round_trips(self, store):
+        inst = Instrument(
+            symbol="BTC",
+            quote_currency="USDT",
+            asset_class=AssetClass.FUTURES,
+            currency="USDT",
+            multiplier=Decimal("0.0001"),
+        )
+        await store.upsert_position(
+            Position(
+                instrument=inst,
+                quantity=Decimal("3"),
+                average_entry_price=Decimal("50000"),
+                updated_at=NOW,
+                position_id="frac",
+            )
+        )
+
+        legs = await store.get_positions(inst)
+
+        assert len(legs) == 1
+        assert legs[0].instrument.multiplier == Decimal("0.0001")
+        assert legs[0].instrument.asset_class is AssetClass.FUTURES
