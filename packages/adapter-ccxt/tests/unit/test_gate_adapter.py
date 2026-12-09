@@ -21,6 +21,7 @@ from ccxt.base import errors as ccxt_errors
 
 from unified_trading_execution.ccxt.adapter import CcxtAdapter
 from unified_trading_execution.ccxt.config import CcxtConfig
+from unified_trading_execution.ccxt.orders import to_gate_client_order_id
 from unified_trading_execution.ccxt.profiles import (
     CcxtEnvironment,
     CcxtMarketType,
@@ -33,6 +34,7 @@ from unified_trading_execution.ccxt.protection import (
     gate_protection_client_order_ids,
     gate_protection_prefix,
 )
+from unified_trading_execution.ccxt.reconciliation import PAGE_SIZE
 from unified_trading_execution.errors import OrderNotFoundError
 from unified_trading_execution.types.enums import (
     AssetClass,
@@ -122,6 +124,7 @@ class FakeGateExchange:
         self.sandbox: list[bool] = []
         self.live: dict[str, dict[str, Any]] = {}
         self.done: list[dict[str, Any]] = []
+        self.offline: list[dict[str, Any]] = []
         self.trades: list[Mapping[str, Any]] = []
         self.positions: list[Mapping[str, Any]] = []
         self._sequence = 0
@@ -249,10 +252,29 @@ class FakeGateExchange:
     async def fetch_order(self, order_id: Any, symbol: Any = None, params: Any = None) -> Any:
         params = params or {}
         self.calls.append(("fetch_order", (order_id, symbol, params)))
-        entry = self._by_id(order_id, trigger=bool(params.get("trigger")))
+        trigger = bool(params.get("trigger"))
+        entry = self._by_id(order_id, trigger=trigger)
+        if entry is None:
+            # Finished orders the listings have not caught up to yet are
+            # still served by the single-order endpoint.
+            entry = next(
+                (
+                    candidate
+                    for candidate in self.offline
+                    if candidate.get("id") == order_id and is_trigger(candidate) == trigger
+                ),
+                None,
+            )
         if entry is None:
             raise ccxt_errors.OrderNotFound(str(order_id))
         return public(entry)
+
+    @staticmethod
+    def _page(items: list[Any], offset: Any, limit: Any) -> list[Any]:
+        start = int(offset or 0)
+        if limit is None:
+            return items[start:]
+        return items[start : start + int(limit)]
 
     async def fetch_open_orders(
         self, symbol: Any = None, since: Any = None, limit: Any = None, params: Any = None
@@ -260,31 +282,35 @@ class FakeGateExchange:
         params = params or {}
         self.calls.append(("fetch_open_orders", dict(params)))
         trigger = bool(params.get("trigger"))
-        return [
+        entries = [
             public(entry)
             for entry in self.live.values()
             if is_trigger(entry) == trigger and (symbol is None or entry.get("symbol") == symbol)
         ]
+        return self._page(entries, params.get("offset"), limit)
 
     async def fetch_closed_orders(
         self, symbol: Any = None, since: Any = None, limit: Any = None, params: Any = None
     ) -> Any:
         params = params or {}
-        self.calls.append(("fetch_closed_orders", (symbol, since, params)))
+        self.calls.append(("fetch_closed_orders", (symbol, since, limit, params)))
         trigger = bool(params.get("trigger"))
-        return [
+        entries = [
             public(entry)
             for entry in self.done
             if is_trigger(entry) == trigger and (symbol is None or entry.get("symbol") == symbol)
         ]
+        return self._page(entries, params.get("offset"), limit)
 
     async def fetch_my_trades(
         self, symbol: Any = None, since: Any = None, limit: Any = None, params: Any = None
     ) -> Any:
-        self.calls.append(("fetch_my_trades", (symbol, since, params)))
-        return [
+        params = params or {}
+        self.calls.append(("fetch_my_trades", (symbol, since, limit, params)))
+        entries = [
             dict(trade) for trade in self.trades if symbol is None or trade.get("symbol") == symbol
         ]
+        return self._page(entries, params.get("offset"), limit)
 
     async def fetch_positions(self, symbols: Any = None, params: Any = None) -> Any:
         self.calls.append(("fetch_positions", params))
@@ -604,7 +630,7 @@ async def test_get_order_finds_a_trigger_order_through_the_trigger_listing(
     assert result.status is OrderStatus.OPEN
     assert result.platform_order_id == "PO-1"
     open_calls = [params for name, params in exchange.calls if name == "fetch_open_orders"]
-    assert {"trigger": True} in open_calls
+    assert any(params.get("trigger") is True for params in open_calls)
 
 
 async def test_get_order_uses_direct_fetch_for_known_refs(
@@ -839,6 +865,132 @@ async def test_spawned_child_join_overrides_the_orphan_ccxt_key(
 
     assert set(fills) == {CLIENT_ORDER_ID}
     assert fills[CLIENT_ORDER_ID][0].platform_fill_id == "T-11"
+
+
+def _trade(fill_id: str, *, order: str = "OID-1", text: str = "") -> dict[str, Any]:
+    return {
+        "id": fill_id,
+        "symbol": "BTC/USDT:USDT",
+        "order": order,
+        "side": "buy",
+        "price": "30000.1",
+        "amount": "0.5",
+        "fee": {"cost": "0.1", "currency": "USDT"},
+        "timestamp": int(NOW.timestamp() * 1000),
+        "info": {"text": text, "order_id": order},
+    }
+
+
+async def test_fills_backfill_settle_trades_on_a_flat_book(
+    factory: RecordingFactory,
+) -> None:
+    """No hints, positions, or open orders: fills still come back.
+
+    After a restart the candidate symbol set is empty, so the venue falls
+    back to the settle-scoped trades listing — the only way a trigger that
+    fired while the engine was down can backfill its fill.
+    """
+    adapter, exchange = await connected(factory)
+    exchange.trades = [_trade("T-flat", order="999", text=to_gate_client_order_id(CLIENT_ORDER_ID))]
+
+    fills = await adapter.fetch_fills(since=NOW)
+
+    assert set(fills) == {CLIENT_ORDER_ID}
+    assert fills[CLIENT_ORDER_ID][0].platform_fill_id == "T-flat"
+    trade_calls = [arguments for name, arguments in exchange.calls if name == "fetch_my_trades"]
+    assert len(trade_calls) == 1
+    symbol, _since, limit, params = trade_calls[0]
+    assert symbol is None
+    assert limit == PAGE_SIZE
+    assert params == {"offset": 0}
+    open_calls = [params for name, params in exchange.calls if name == "fetch_open_orders"]
+    assert open_calls and all("offset" in params for params in open_calls)
+
+
+async def test_fills_paginate_trades_past_one_page(factory: RecordingFactory) -> None:
+    adapter, exchange = await connected(factory)
+    await adapter.place_order(make_order(OrderType.LIMIT))
+    venue_id = next(iter(exchange.live))
+    exchange.trades = [_trade(f"T-{index}", text=venue_id) for index in range(PAGE_SIZE + 1)]
+
+    fills = await adapter.fetch_fills()
+
+    assert len(fills[CLIENT_ORDER_ID]) == PAGE_SIZE + 1
+    trade_calls = [arguments for name, arguments in exchange.calls if name == "fetch_my_trades"]
+    offsets = [arguments[3].get("offset") for arguments in trade_calls]
+    assert offsets == [0, PAGE_SIZE]
+
+
+async def test_fills_paginate_the_closed_order_history(factory: RecordingFactory) -> None:
+    """An unresolved trade pulls finished orders; that listing paginates too."""
+    adapter, exchange = await connected(factory)
+    await adapter.place_order(make_order(OrderType.LIMIT))
+    exchange.trades = [_trade("T-orphan", order="424242", text="ao-1")]
+    for index in range(PAGE_SIZE + 1):
+        exchange.done.append(
+            {
+                "id": f"D-{index}",
+                "symbol": "BTC/USDT:USDT",
+                "status": "closed",
+                "timestamp": int(NOW.timestamp() * 1000),
+                "info": {"status": "finished", "finish_as": "succeeded"},
+            }
+        )
+
+    fills = await adapter.fetch_fills()
+
+    # The orphan fill keeps its namespaced venue key rather than a client id.
+    assert set(fills) == {"ccxt-424242"}
+    closed_calls = [
+        arguments for name, arguments in exchange.calls if name == "fetch_closed_orders"
+    ]
+    regular = [arguments for arguments in closed_calls if not arguments[3].get("trigger")]
+    assert [arguments[3].get("offset") for arguments in regular] == [0, PAGE_SIZE]
+    assert all(arguments[2] == PAGE_SIZE for arguments in regular)
+
+
+async def test_spawned_child_join_reads_the_parent_order_directly(
+    factory: RecordingFactory,
+) -> None:
+    """A fresh adapter joins through ``fetch_order``, not the lagging listing.
+
+    The finished ``price_orders`` listing trails the fill by minutes, but the
+    ``ao-<parent id>`` trade text names the parent directly and the
+    single-order endpoint serves finished orders immediately.
+    """
+    adapter, exchange = await connected(factory)
+    venue_cid = to_gate_client_order_id(CLIENT_ORDER_ID)
+    exchange.offline.append(
+        {
+            "id": "PO-777",
+            "clientOrderId": venue_cid,
+            "status": "closed",
+            "symbol": "BTC/USDT:USDT",
+            "type": "market",
+            "side": "sell",
+            "price": None,
+            "triggerPrice": 29000.0,
+            "amount": "0.5",
+            "filled": "0.5",
+            "timestamp": int(NOW.timestamp() * 1000),
+            "info": {
+                "id": 777,
+                "status": "finished",
+                "finish_as": "succeeded",
+                "trade_id": 0,
+                "trigger": {"price": "29000", "rule": 1},
+                "initial": {"text": venue_cid},
+            },
+        }
+    )
+    exchange.trades = [_trade("T-direct", order="CHILD-9", text="ao-PO-777")]
+
+    fills = await adapter.fetch_fills()
+
+    assert set(fills) == {CLIENT_ORDER_ID}
+    assert fills[CLIENT_ORDER_ID][0].platform_fill_id == "T-direct"
+    fetch_calls = [arguments for name, arguments in exchange.calls if name == "fetch_order"]
+    assert ("PO-777", "BTC/USDT:USDT", {"trigger": True}) in fetch_calls
 
 
 async def test_balance_stream_deltas_normalize_to_empty(factory: RecordingFactory) -> None:

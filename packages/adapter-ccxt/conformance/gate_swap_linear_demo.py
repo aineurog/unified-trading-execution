@@ -34,9 +34,11 @@ Read only by default. Pass ``--execute`` to place and cancel orders; add
 ``--market-order`` to place a small market order so a fill can be joined.
 Pass ``--streams`` to validate private stream delivery, ``--protection``
 to open one position and exercise the position TP/SL contract, ``--trailing``
-for core synthetic trailing over the owned protection, and ``--trigger-fire``
-to prove the fired-trigger fill join. ``--streams`` runs standalone and must
-not be combined with ``--execute`` or ``--market-order``.
+for core synthetic trailing over the owned protection, ``--trigger-fire``
+to prove the fired-trigger fill join, and ``--restart-backfill`` to prove a
+fresh adapter backfills fills after a restart on a flat book. ``--streams``
+runs standalone and must not be combined with ``--execute`` or
+``--market-order``.
 
 Every step prints one ``PASS``, ``FAIL``, or ``SKIP`` line. The exit code is
 non zero when any check fails. Resting orders are cancelled on exit and any
@@ -51,6 +53,7 @@ import os
 import sys
 import uuid
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from datetime import UTC, datetime
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from typing import Any
@@ -1506,6 +1509,249 @@ async def _trigger_fire_pass(
                 )
 
 
+async def _restart_backfill_pass(
+    adapter: CcxtAdapter,
+    config: CcxtConfig,
+    instrument: Instrument,
+    quantity: Decimal,
+    timeout: float,
+    offset: Decimal,
+    report: Report,
+) -> None:
+    """Prove fills backfill on a fresh adapter with an empty book.
+
+    Phase one opens a long and rests a reduce-only sell stop just below the
+    market — the same shape as ``--trigger-fire`` — then disconnects before
+    the venue is expected to resolve it. Phase two connects a brand-new
+    adapter with no order refs, hints, or open orders and polls
+    ``fetch_fills`` until the fired child's execution joins back to the
+    trigger's client id through the settle-scoped trades listing plus the
+    finished ``price_orders`` history.
+    """
+    if OrderType.STOP not in adapter.supported_order_types():
+        report.skip("restart_backfill.supported", "STOP orders are not advertised")
+        return
+
+    symbol = instrument.platform_symbol
+    if symbol is None:
+        report.check("restart_backfill.symbol", False, "instrument has no platform symbol")
+        return
+    try:
+        positions = await adapter.fetch_positions()
+    except Exception as exc:
+        report.check("restart_backfill.flat", False, _error(exc))
+        return
+    open_legs = [entry for entry in positions if entry.instrument.platform_symbol == symbol]
+    report.check(
+        "restart_backfill.flat",
+        not open_legs,
+        f"open_legs={len(open_legs)}" if open_legs else "no open leg",
+    )
+    if open_legs:
+        return
+
+    try:
+        ticker = await adapter.fetch_ticker(instrument)
+    except Exception as exc:
+        report.check("restart_backfill.ticker", False, _error(exc))
+        return
+    mid = _mid_price(ticker)
+    if mid is None or mid <= 0:
+        report.check("restart_backfill.ticker", False, "no mid, last, or mark price")
+        return
+    report.info("restart_backfill.ticker", f"mid={mid}")
+
+    started_at = datetime.now(UTC)
+    open_id: str | None = None
+    trigger_id: str | None = None
+    position: Position | None = None
+    restarted: CcxtAdapter | None = None
+    try:
+        opened = UnifiedOrder(
+            instrument=instrument,
+            order_type=OrderType.MARKET,
+            side=OrderSide.BUY,
+            quantity=quantity,
+            time_in_force=TimeInForce.GTC,
+            client_order_id=str(uuid.uuid4()),
+        )
+        try:
+            await adapter.place_order(opened)
+        except Exception as exc:
+            report.check("restart_backfill.open", False, _error(exc))
+            return
+        open_id = opened.client_order_id
+        await _await_status(
+            adapter,
+            open_id,
+            (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED),
+            label="restart_backfill.open_status",
+            report=report,
+        )
+        position, error = await _await_open_position(adapter, symbol)
+        if position is None or position.position_id is None:
+            detail = _error(error) if error is not None else "venue reported no position id"
+            report.check("restart_backfill.open", False, detail)
+            return
+        report.check(
+            "restart_backfill.open",
+            True,
+            f"position_id={position.position_id} quantity={position.quantity}",
+        )
+
+        client = adapter._require_client()
+        order_symbol = adapter._order_symbol(client, instrument)
+        ref = ticker.last if ticker.last is not None and ticker.last > 0 else mid
+        trigger_price = Decimal(
+            adapter._format_price(client, order_symbol, ref * (Decimal("1") - offset))
+        )
+        trigger = UnifiedOrder(
+            instrument=instrument,
+            order_type=OrderType.STOP,
+            side=OrderSide.SELL,
+            quantity=abs(position.quantity),
+            time_in_force=TimeInForce.GTC,
+            client_order_id=str(uuid.uuid4()),
+            stop_price=trigger_price,
+            reduce_only=True,
+        )
+        trigger_id = trigger.client_order_id
+        try:
+            await adapter.place_order(trigger)
+        except Exception as exc:
+            report.check("restart_backfill.place", False, _error(exc))
+            return
+        report.check(
+            "restart_backfill.place",
+            True,
+            f"trigger={trigger_price} mid={mid}",
+        )
+
+        # Simulate the engine dying with the trigger still resting.
+        await adapter.disconnect()
+        report.info("restart_backfill.disconnect", "adapter down with trigger resting")
+
+        fresh = _make_adapter(config)
+        restarted = fresh
+        try:
+            await fresh.connect()
+        except Exception as exc:
+            report.check("restart_backfill.reconnect", False, _error(exc))
+            return
+        report.check(
+            "restart_backfill.reconnect",
+            fresh.is_connected,
+            "fresh adapter connected" if fresh.is_connected else "not connected",
+        )
+
+        # The venue resolves the trigger while the first adapter is down.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        flat = False
+        while loop.time() < deadline and not flat:
+            try:
+                legs = [
+                    entry
+                    for entry in await fresh.fetch_positions()
+                    if entry.instrument.platform_symbol == symbol
+                ]
+                flat = not legs
+            except Exception:
+                flat = False
+            if not flat:
+                await asyncio.sleep(5)
+        report.check(
+            "restart_backfill.fired_flat",
+            flat,
+            (
+                "trigger resolved while the adapter was down"
+                if flat
+                else f"position still open after {timeout:.0f}s"
+            ),
+        )
+
+        # The open order's fill carries its own ``t-`` text and must join
+        # with no session state at all.
+        try:
+            fills = await fresh.fetch_fills(since=started_at)
+        except Exception as exc:
+            report.check("restart_backfill.open_fill", False, _error(exc))
+        else:
+            matched_open = fills.get(open_id or "", [])
+            report.check(
+                "restart_backfill.open_fill",
+                bool(matched_open),
+                (f"fills={len(matched_open)} keys={list(fills)[:6]} want={open_id}"),
+            )
+
+        # The spawned child's fill joins as soon as it appears in the trades
+        # listing — the ``ao-`` text resolves the parent through a direct
+        # fetch_order, so no history lag is involved. The wait is only for
+        # the child's own fill latency, same as --trigger-fire.
+        matched_trigger: list[Any] = []
+        last_keys: list[str] = []
+        listing_deadline = loop.time() + timeout
+        while loop.time() < listing_deadline and not matched_trigger:
+            try:
+                fills = await fresh.fetch_fills(since=started_at)
+                last_keys = list(fills.keys())
+                matched_trigger = fills.get(trigger_id or "", [])
+            except Exception as exc:
+                report.check("restart_backfill.fill_fetch", False, _error(exc))
+                break
+            report.info(
+                "restart_backfill.poll",
+                f"fills={len(matched_trigger)} keys={last_keys[:6]}",
+            )
+            if matched_trigger:
+                break
+            await asyncio.sleep(15)
+        report.check(
+            "restart_backfill.trigger_fill",
+            bool(matched_trigger),
+            (
+                f"fills={len(matched_trigger)} platform_fill_id="
+                f"{matched_trigger[0].platform_fill_id if matched_trigger else None} "
+                f"keys={last_keys[:6]} want={trigger_id}"
+            ),
+        )
+        position = None
+    finally:
+        if restarted is not None and restarted.is_connected:
+            try:
+                legs = [
+                    entry
+                    for entry in await restarted.fetch_positions()
+                    if entry.instrument.platform_symbol == symbol
+                ]
+                if legs:
+                    close = UnifiedOrder(
+                        instrument=instrument,
+                        order_type=OrderType.MARKET,
+                        side=OrderSide.SELL,
+                        quantity=sum((abs(entry.quantity) for entry in legs), Decimal("0")),
+                        time_in_force=TimeInForce.GTC,
+                        client_order_id=str(uuid.uuid4()),
+                        reduce_only=True,
+                    )
+                    await restarted.place_order(close)
+                    await _await_status(
+                        restarted,
+                        close.client_order_id,
+                        (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED),
+                        label="restart_backfill.close",
+                        report=report,
+                    )
+            except Exception as exc:
+                report.check("restart_backfill.close", False, _error(exc))
+            with suppress(Exception):
+                await restarted.disconnect()
+            position = None
+        if not adapter.is_connected:
+            with suppress(Exception):
+                await adapter.connect()
+
+
 async def _cleanup(adapter: CcxtAdapter, client_order_ids: list[str], report: Report) -> None:
     for client_order_id in reversed(client_order_ids):
         try:
@@ -1573,6 +1819,19 @@ async def _run(args: argparse.Namespace) -> int:
         if args.trigger_fire:
             await _trigger_fire_pass(
                 adapter,
+                instrument,
+                quantity,
+                args.trigger_fire_timeout,
+                args.trigger_fire_offset,
+                report,
+            )
+            await _read_account(adapter, report)
+            return report.exit_code
+
+        if args.restart_backfill:
+            await _restart_backfill_pass(
+                adapter,
+                config,
                 instrument,
                 quantity,
                 args.trigger_fire_timeout,
@@ -1711,6 +1970,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="open a position and prove a fired trigger's fill joins via trade_id",
     )
+    mode.add_argument(
+        "--restart-backfill",
+        action="store_true",
+        help=(
+            "open a position, rest a trigger, disconnect, and prove a fresh "
+            "adapter backfills the fills through the settle-scoped trades listing"
+        ),
+    )
     parser.add_argument(
         "--trigger-fire-timeout",
         type=float,
@@ -1728,7 +1995,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "--streams runs standalone; do not combine it with --execute or --market-order"
         )
-    if args.market_order or args.protection or args.trailing or args.trigger_fire:
+    if (
+        args.market_order
+        or args.protection
+        or args.trailing
+        or args.trigger_fire
+        or args.restart_backfill
+    ):
         args.execute = True
     return asyncio.run(_run(args))
 

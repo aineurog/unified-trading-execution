@@ -47,6 +47,9 @@ from unified_trading_execution.ccxt.protection import (
 )
 from unified_trading_execution.ccxt.reconciliation import (
     FILL_LOOKBACK_MARGIN_MS,
+    MAX_PAGES,
+    PAGE_SIZE,
+    fetch_pages,
     order_id_client_map,
     to_platform_order_snapshot,
     trade_client_order_id,
@@ -443,9 +446,11 @@ class GateLinearSwapBehavior(VenueBehavior):
         """Fetch trades per symbol and join them, including fired triggers.
 
         Gate fills are contract scoped, so the candidate symbols come from
-        submission hints, open orders, and open positions. A fired price order
-        fills through a spawned child order whose id is unrelated to the parent
-        client id; the parent's ``info.trade_id`` joins the child back.
+        submission hints, open orders, and open positions — with one
+        settle-scoped fallback for the flat-book restart case. A fired price
+        order fills through a spawned child order whose id is unrelated to
+        the parent client id; the parent's ``info.trade_id`` joins the child
+        back.
         """
         adapter = self._adapter
         client = adapter._require_client()
@@ -458,14 +463,13 @@ class GateLinearSwapBehavior(VenueBehavior):
         )
         open_entries = await self.fetch_open_entries(client)
         symbols = await self._trade_symbols(open_entries)
-        trades: list[Mapping[str, object]] = []
-        for symbol in symbols:
-
-            def fetch_trades(s: str = symbol) -> Any:
-                return client.fetch_my_trades(s, since_ms, None, {})
-
-            page = await adapter._call("fetch_my_trades", fetch_trades)
-            trades.extend(self._entry_list(page, "fetch_my_trades"))
+        if symbols:
+            trades = await self._fetch_symbol_trades(client, symbols, since_ms)
+        else:
+            # No hints, positions, or open orders: a trigger that fired while
+            # the engine was down still leaves trades on the settle-scoped
+            # listing, which needs no contract filter.
+            trades = await self._fetch_settle_trades(client, since_ms)
         if not trades:
             return {}
 
@@ -479,8 +483,13 @@ class GateLinearSwapBehavior(VenueBehavior):
         )
         if unresolved:
             history_since_ms = self._history_since_ms(since)
+            history_symbols = set(symbols)
+            for trade in trades:
+                trade_symbol = trade.get("symbol")
+                if isinstance(trade_symbol, str) and trade_symbol.strip():
+                    history_symbols.add(trade_symbol)
             history_entries: list[Mapping[str, object]] = []
-            for symbol in symbols:
+            for symbol in sorted(history_symbols):
                 history_entries.extend(
                     await self._history_entries(
                         client, trigger=False, symbol=symbol, since_ms=history_since_ms
@@ -493,7 +502,7 @@ class GateLinearSwapBehavior(VenueBehavior):
                 )
             id_map.update(order_id_client_map(history_entries, exchange_id="gate"))
             id_map.update(self._child_order_map(history_entries))
-        self._join_spawned_children(trades, id_map)
+        await self._join_spawned_children(client, trades, id_map)
         return adapter._translate_fills(client, trades, id_map)
 
     def entry_is_trigger(self, entry: Mapping[str, object]) -> bool:
@@ -700,6 +709,54 @@ class GateLinearSwapBehavior(VenueBehavior):
                 symbols.add(platform_symbol)
         return sorted(symbols)
 
+    async def _fetch_symbol_trades(
+        self,
+        client: Any,
+        symbols: list[str],
+        since_ms: int | None,
+    ) -> list[Mapping[str, object]]:
+        """Page the contract-scoped trades listing for each candidate symbol."""
+        adapter = self._adapter
+        trades: list[Mapping[str, object]] = []
+        for symbol in symbols:
+
+            async def fetch_trades_page(offset: int, s: str = symbol) -> Any:
+                return await adapter._call(
+                    "fetch_my_trades",
+                    lambda: client.fetch_my_trades(s, since_ms, PAGE_SIZE, {"offset": offset}),
+                )
+
+            trades.extend(
+                await fetch_pages(
+                    fetch_trades_page,
+                    page_size=PAGE_SIZE,
+                    max_pages=MAX_PAGES,
+                    label=f"fetch_my_trades {symbol}",
+                )
+            )
+        return trades
+
+    async def _fetch_settle_trades(
+        self,
+        client: Any,
+        since_ms: int | None,
+    ) -> list[Mapping[str, object]]:
+        """Page the settle-scoped trades listing without a contract filter.
+
+        ``my_trades/timerange`` treats ``contract`` as optional, so this
+        covers every USDT swap on the account — the only way to see fills
+        for contracts the adapter holds no hint, position, or open order for.
+        """
+        return await fetch_pages(
+            lambda offset: self._adapter._call(
+                "fetch_my_trades",
+                lambda: client.fetch_my_trades(None, since_ms, PAGE_SIZE, {"offset": offset}),
+            ),
+            page_size=PAGE_SIZE,
+            max_pages=MAX_PAGES,
+            label="fetch_my_trades",
+        )
+
     async def _open_entries(
         self,
         client: Any,
@@ -710,14 +767,20 @@ class GateLinearSwapBehavior(VenueBehavior):
         """Read pending orders from one Gate order space.
 
         ``trigger=True`` selects the ``price_orders`` listing; without it the
-        call returns only regular orders.
+        call returns only regular orders. Both listings paginate by offset.
         """
         params: dict[str, object] = {"trigger": True} if trigger else {}
-        response = await self._adapter._call(
-            "fetch_open_orders",
-            lambda: client.fetch_open_orders(symbol, None, None, params),
+        return await fetch_pages(
+            lambda offset: self._adapter._call(
+                "fetch_open_orders",
+                lambda: client.fetch_open_orders(
+                    symbol, None, PAGE_SIZE, {**params, "offset": offset}
+                ),
+            ),
+            page_size=PAGE_SIZE,
+            max_pages=MAX_PAGES,
+            label="fetch_open_orders",
         )
-        return self._entry_list(response, "fetch_open_orders")
 
     async def _history_entries(
         self,
@@ -731,22 +794,33 @@ class GateLinearSwapBehavior(VenueBehavior):
 
         For trigger orders the swap timerange endpoint does not serve
         ``price_orders``, so the finished listing is read without a venue side
-        filter and narrowed client side by timestamp instead.
+        filter and narrowed client side by timestamp instead. Both listings
+        paginate by offset.
         """
         if trigger:
-            response = await self._adapter._call(
-                "fetch_closed_orders",
-                lambda: client.fetch_closed_orders(symbol, None, None, {"trigger": True}),
+            entries = await fetch_pages(
+                lambda offset: self._adapter._call(
+                    "fetch_closed_orders",
+                    lambda: client.fetch_closed_orders(
+                        symbol, None, PAGE_SIZE, {"trigger": True, "offset": offset}
+                    ),
+                ),
+                page_size=PAGE_SIZE,
+                max_pages=MAX_PAGES,
+                label="fetch_closed_orders",
             )
-            entries = self._entry_list(response, "fetch_closed_orders")
             if since_ms is None:
                 return entries
             return [entry for entry in entries if self._entry_is_recent(entry, since_ms)]
-        response = await self._adapter._call(
-            "fetch_closed_orders",
-            lambda: client.fetch_closed_orders(symbol, since_ms, None, {}),
+        return await fetch_pages(
+            lambda offset: self._adapter._call(
+                "fetch_closed_orders",
+                lambda: client.fetch_closed_orders(symbol, since_ms, PAGE_SIZE, {"offset": offset}),
+            ),
+            page_size=PAGE_SIZE,
+            max_pages=MAX_PAGES,
+            label="fetch_closed_orders",
         )
-        return self._entry_list(response, "fetch_closed_orders")
 
     @staticmethod
     def _entry_is_recent(entry: Mapping[str, object], since_ms: int) -> bool:
@@ -800,23 +874,25 @@ class GateLinearSwapBehavior(VenueBehavior):
                 mapping[child_id.strip()] = client_order_id
         return mapping
 
-    @staticmethod
-    def _join_spawned_children(
+    async def _join_spawned_children(
+        self,
+        client: Any,
         trades: list[Mapping[str, object]],
         id_map: dict[str, str],
     ) -> None:
         """Join a fired trigger's child fills through the trade's own text.
 
         Gate spawns the triggered order with ``text='ao-<parent order id>'``,
-        which rides on the trade itself — unlike ``info.trade_id`` on the
-        parent, which only appears once the finished price-order listing
-        catches up. The parent id resolves through *id_map* when the trigger
-        was submitted by this adapter; the ``trade_id`` hop remains as the
-        fallback for parents this session did not place. A ``ccxt-`` key is
-        the orphan placeholder, not a client id, so the join overrides it —
-        stream order payloads otherwise pin the spawned child to its own
-        synthesized id before this join can run.
+        which rides on the trade itself. The parent id resolves through
+        *id_map* when the trigger was submitted by this adapter; on a fresh
+        adapter the finished ``price_orders`` listing can lag the fill by
+        minutes, so the parent is read directly through ``fetch_order`` —
+        the single-order endpoint serves finished orders immediately. A
+        ``ccxt-`` key is the orphan placeholder, not a client id, so the
+        join overrides it — stream order payloads otherwise pin the spawned
+        child to its own synthesized id before this join can run.
         """
+        parents: dict[str, str | None] = {}
         for trade in trades:
             order_id = trade_order_id(trade)
             if order_id is None:
@@ -834,8 +910,48 @@ class GateLinearSwapBehavior(VenueBehavior):
             if not parent_id:
                 continue
             parent_cid = id_map.get(parent_id)
+            if parent_cid is None:
+                if parent_id not in parents:
+                    parents[parent_id] = await self._spawned_parent_client_id(
+                        client, parent_id, trade.get("symbol")
+                    )
+                parent_cid = parents[parent_id]
+                if parent_cid is not None:
+                    id_map.setdefault(parent_id, parent_cid)
             if parent_cid is not None:
                 id_map[order_id] = parent_cid
+
+    async def _spawned_parent_client_id(
+        self,
+        client: Any,
+        parent_id: str,
+        symbol: object,
+    ) -> str | None:
+        """Read a fired price order directly and return its client order id.
+
+        The ``ao-`` trade text names the parent in the ``price_orders``
+        space, so the lookup must carry the trigger flag. A missing or
+        unreadable parent leaves the fill on its ``ccxt-`` key for the next
+        poll rather than failing the whole fills read.
+        """
+        try:
+            entry = await self._adapter._call(
+                "fetch_order",
+                lambda: client.fetch_order(
+                    parent_id,
+                    symbol if isinstance(symbol, str) else None,
+                    {"trigger": True},
+                ),
+            )
+        except Exception as exc:
+            logger.info("gate ao-join parent lookup failed for %s: %s", parent_id, exc)
+            return None
+        if not isinstance(entry, Mapping):
+            return None
+        client_order_id = entry_client_order_id(entry, exchange_id="gate")
+        if isinstance(client_order_id, str) and client_order_id.strip():
+            return client_order_id
+        return None
 
     def _match_entry(
         self,
