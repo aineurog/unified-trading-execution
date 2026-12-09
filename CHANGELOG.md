@@ -24,6 +24,17 @@ versioning once it reaches a stable API.
   day history window; and a fired trigger joins its fill through
   `linkedAlgoOrd`. Evidence lives at
   `packages/adapter-ccxt/certifications/okx-swap-linear.md`.
+- Third reviewed profile for Gate linear swaps on the venue testnet, net
+  account mode, recorded as `sandbox_validated` after passing testnet
+  conformance runs. Trigger orders route through `price_orders`; client order
+  ids round trip through a reversible `t-` plus base64url `text` encoding;
+  position legs derive identity from the venue `open_time`; open orders and
+  history combine the regular and trigger spaces and page with `offset`/
+  `limit`; and fills backfill through the settle-scoped trades listing after
+  a restart. Streams certify order and fill channels while position and
+  balance channels stay subscribed but publish nothing by design, and trigger
+  orders are covered by REST reconcile only. Evidence lives at
+  `packages/adapter-ccxt/certifications/gate-swap-linear.md`.
 - A capability matrix that enables a feature only when the profile certifies
   it and the implementation serves it. Denied and stale profiles enable
   nothing, and no feature is inferred from CCXT `has` flags.

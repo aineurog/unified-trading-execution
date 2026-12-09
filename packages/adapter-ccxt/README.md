@@ -46,12 +46,26 @@ stop and re-places the pair as an `oco`. Native `move_order_stop` is explicitly
 unsupported. The recorded `--trailing` demo run certifies `TRAILING`, and the
 matrix reports it because the profile certifies both protection and trailing.
 
+The third reviewed profile is Gate linear swaps on the venue testnet, in net
+account mode, recorded as `sandbox_validated`. Trigger orders route through
+Gate's `price_orders` endpoints, client order ids round trip through the
+reversible `t-` plus base64url `text` encoding, position legs derive their
+identity from the venue `open_time`, and fills backfill through the
+settle-scoped trades listing after a restart. Private streams certify order
+and fill channels; the position and balance channels are subscribed but
+publish nothing by design (position deltas carry no `open_time`, balance rows
+never carry `free`/`available`), and trigger orders are covered by REST
+reconcile only. The recorded testnet runs are at
+`certifications/gate-swap-linear.md`. Position protection and trailing are
+implemented but not yet certified for this profile.
+
 Private streams are implemented behind `STREAMS` evidence: a profile that
 certifies them builds the client from `ccxt.pro` and supervises order, fill,
 balance, and position watches with reconnect and REST gap repair. OKX linear
-swaps in the demo environment certify `STREAMS` after the recorded demo run; no
-other shipped profile does, and streams never downgrade silently to polling. The
-demo conformance harness validates the supervisor with `--streams`.
+swaps in the demo environment and Gate linear swaps on the testnet certify
+`STREAMS`; no other shipped profile does, and streams never downgrade silently
+to polling. The demo conformance harness validates the supervisor with
+`--streams`.
 
 ## Installation
 
@@ -100,12 +114,12 @@ pytest packages/adapter-ccxt/tests/
 ```
 
 The suite covers profile selection, capability reporting, the venue behavior
-contract, Kraken spot and OKX linear swap order translation, trigger orders,
-recovery, reconciliation, market data, rate limits, the read only probe, private
-stream translation and supervision, the owned position protection contract,
-synthetic trailing over that protection, and the explicit unsupported native
-trailing contract. It uses deterministic fakes for the vendor client; no live
-account is used.
+contract, Kraken spot, OKX linear swap, and Gate linear swap order translation,
+trigger orders, recovery, reconciliation, market data, rate limits, the read
+only probe, private stream translation and supervision, the owned position
+protection contract, synthetic trailing over that protection, and the explicit
+unsupported native trailing contract. It uses deterministic fakes for the
+vendor client; no live account is used.
 
 The adapter resolves one venue behavior per profile from a static map in
 `unified_trading_execution/ccxt/venues/`. The generic mechanics stay in the
@@ -161,6 +175,25 @@ keeping the take profit, and cancelling with clear removes the owned protection.
 It clears protection and closes the position reduce only on the way out, even
 when a step fails. `--streams`, `--protection`, and `--trailing` are mutually
 exclusive, and `--protection` and `--trailing` imply `--execute`.
+
+`conformance/gate_swap_linear_demo.py` is the operator run pass for the Gate
+linear swap testnet profile. It reads credentials from `GATE_TESTNET_API_KEY`,
+`GATE_TESTNET_API_SECRET`, and `GATE_TESTNET_API_PASSPHRASE` and never prints
+them. The same mode flags apply, plus two Gate specific passes:
+
+```bash
+# Prove a fired trigger's fill joins back to the parent client id
+python packages/adapter-ccxt/conformance/gate_swap_linear_demo.py --trigger-fire
+
+# Prove a fresh adapter backfills fills after a restart with no session state
+python packages/adapter-ccxt/conformance/gate_swap_linear_demo.py --restart-backfill
+```
+
+`--restart-backfill` opens a position, rests a reduce-only trigger, disconnects
+the adapter, reconnects a fresh one, lets the venue resolve the trigger while
+down, and polls `fetch_fills` until both the regular fill and the spawned
+child's fill join to their client ids. `--trigger-fire-timeout` and
+`--trigger-fire-offset` tune the wait and trigger distance.
 
 Every step prints one `PASS`, `FAIL`, or `SKIP` line, and the process exits non
 zero when a check fails. Resting orders are cancelled on exit. Add `--symbol`

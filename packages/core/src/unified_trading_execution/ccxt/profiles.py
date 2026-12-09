@@ -221,8 +221,9 @@ class CcxtProfileRegistry:
 # The shipped allowlist. Kraken spot stays a candidate until its first slice
 # passes a venue test. OKX linear swaps are validated against the demo
 # environment, which is the substitute used because Kraken advertises no sandbox
-# at the pinned CCXT release. Bitget linear swaps stay out of the shipped
-# allowlist until their certification record exists.
+# at the pinned CCXT release. Gate linear swaps are validated against the
+# venue testnet at sandbox_validated; Bitget linear swaps stay out of the
+# shipped allowlist until their certification record exists.
 DEFAULT_PROFILE_REGISTRY = CcxtProfileRegistry(
     (
         ProfileCertification(
@@ -257,6 +258,35 @@ DEFAULT_PROFILE_REGISTRY = CcxtProfileRegistry(
                 "client order id. Validated by the recorded demo conformance run, "
                 "including private stream delivery, position protection, and "
                 "synthetic trailing."
+            ),
+        ),
+        ProfileCertification(
+            key=ExchangeProfileKey(
+                "gate",
+                CcxtMarketType.SWAP,
+                "linear",
+                CcxtEnvironment.SANDBOX,
+            ),
+            status=CertificationStatus.SANDBOX_VALIDATED,
+            capabilities=frozenset(
+                {
+                    ProfileCapability.ORDER_TYPES,
+                    ProfileCapability.CLIENT_ORDER_ID,
+                    ProfileCapability.POSITION_IDENTITY,
+                    ProfileCapability.RECONCILIATION,
+                    ProfileCapability.MARKET_DATA,
+                    ProfileCapability.STREAMS,
+                }
+            ),
+            account_modes=frozenset({"net"}),
+            notes=(
+                "Gate linear swaps on the venue testnet, net account mode. "
+                "Trigger orders route through price_orders and fills backfill "
+                "through the settle-scoped trades listing after a restart. "
+                "Streams certify order and fill channels; position and balance "
+                "channels are subscribed but publish nothing by design, and "
+                "trigger orders are covered by REST reconcile only. Validated "
+                "by the recorded testnet conformance runs."
             ),
         ),
     )

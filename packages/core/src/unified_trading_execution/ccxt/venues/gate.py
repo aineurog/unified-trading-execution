@@ -242,22 +242,26 @@ class GateLinearSwapBehavior(VenueBehavior):
     ) -> Position:
         """Translate one streamed position leg.
 
-        Only rows carrying ``open_time`` (mapped to the unified ``timestamp``)
-        can build the derived leg id ``symbol:side:open_time_ms`` — identical
-        to REST identity. Incremental deltas carry no ``open_time`` at all, so
-        they resolve to ``position_id=None`` and the deduplicator drops them
-        rather than guessing; REST ``fetch_positions`` stays authoritative.
+        The channel pushes deltas only — no subscribe-time snapshot — and no
+        row carries ``open_time`` or a position id, so the derived leg id
+        ``symbol:side:open_time_ms`` cannot be built. Rows resolve to
+        ``position_id=None`` and the deduplicator drops them rather than
+        guessing; REST ``fetch_positions`` stays authoritative. Verified
+        against raw ``futures.positions`` payloads on testnet.
         """
         position = parse_position(entry, instrument=instrument, fallback_time=fallback_time)
         return apply_gate_position_identity(position, entry)
 
     def normalize_balance_entry(self, entry: Mapping[str, object]) -> Mapping[str, object]:
-        """Drop Gate ledger deltas, which are not balance snapshots.
+        """Drop Gate ledger deltas, which cannot express a free balance.
 
         The futures balances channel pushes per-currency ledger entries
-        (``fee``, ``pnl``, ``trade``) carrying a ``change`` amount, never the
-        free/used/total triple the balance mirror requires. Reporting empty
-        maps publishes nothing instead of inventing a free balance.
+        (``fee``, ``pnl``, ``trade``). Each row carries an absolute
+        ``balance`` that tracks REST ``total`` exactly, plus a ``change``
+        delta — but never ``available``/``free``/``used``, and margin locks
+        produce no message at all. Publishing the total as free would
+        overstate available margin by the locked amount, so nothing is
+        published and REST ``fetch_balance`` stays authoritative.
         """
         return {"free": {}, "used": {}, "total": {}}
 
