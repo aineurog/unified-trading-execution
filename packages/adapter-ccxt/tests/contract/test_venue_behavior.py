@@ -65,9 +65,11 @@ def _load_test_module(name: str) -> ModuleType:
 _CAPS = _load_test_module("test_capabilities")
 _OKX = _load_test_module("test_okx_protection")
 _BITGET = _load_test_module("test_bitget_adapter")
+_GATE = _load_test_module("test_gate_adapter")
 
 SWAP = CcxtMarketType.SWAP
 DEMO = CcxtEnvironment.DEMO
+SANDBOX = CcxtEnvironment.SANDBOX
 PROTECTION = ProfileCapability.PROTECTION
 
 KRAKEN_SPOT = Instrument(
@@ -78,6 +80,7 @@ KRAKEN_SPOT = Instrument(
 )
 OKX_KEY = ExchangeProfileKey("okx", SWAP, "linear", DEMO)
 BITGET_KEY = ExchangeProfileKey("bitget", SWAP, "linear", DEMO)
+GATE_KEY = ExchangeProfileKey("gate", SWAP, "linear", SANDBOX)
 
 
 def _registry_for(key: ExchangeProfileKey) -> CcxtProfileRegistry:
@@ -234,6 +237,33 @@ async def _connect_bitget(
     return adapter, recording.instances[0]
 
 
+async def _connect_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    capabilities: frozenset[ProfileCapability],
+) -> tuple[CcxtAdapter, Any]:
+    recording = _GATE.RecordingFactory()
+    monkeypatch.setattr(ccxt_async, "gate", recording)
+    registry = CcxtProfileRegistry(
+        (
+            ProfileCertification(
+                key=GATE_KEY,
+                status=CertificationStatus.MOCK_TESTED,
+                capabilities=frozenset(capabilities),
+            ),
+        )
+    )
+    config = CcxtConfig(
+        "gate",
+        market_type=SWAP,
+        subtype="linear",
+        environment=SANDBOX,
+        account_mode="net",
+    )
+    adapter = CcxtAdapter(config, profile_registry=registry)
+    await adapter.connect()
+    return adapter, recording.instances[0]
+
+
 async def _connect_kraken(monkeypatch: pytest.MonkeyPatch) -> tuple[CcxtAdapter, Any]:
     adapter = await _CAPS.connected(monkeypatch, market=_CAPS.SPOT_MARKET)
     return adapter, None
@@ -253,6 +283,18 @@ def _seed_bitget_open(exchange: Any) -> None:
 
 def _seed_bitget_flat(exchange: Any) -> None:
     exchange.positions = [_BITGET.make_position(contracts=0)]
+
+
+def _seed_gate_open(exchange: Any) -> None:
+    exchange.positions = [_GATE.make_position()]
+
+
+def _seed_gate_flat(exchange: Any) -> None:
+    exchange.positions = [_GATE.make_position(contracts=0)]
+
+
+def _gate_protective_count(exchange: Any) -> int:
+    return sum(1 for entry in exchange.live.values() if _GATE.is_protection(entry))
 
 
 def _okx_protective_count(exchange: Any) -> int:
@@ -291,6 +333,17 @@ PROTECTED_VENUES = (
         seed_flat=_seed_bitget_flat,
         protective_count=_bitget_protective_count,
     ),
+    ProtectedVenue(
+        name="gate-linear-swap",
+        connect=_connect_gate,
+        instrument=_GATE.BTC_USDT_SWAP,
+        position_id=_GATE.POSITION_ID,
+        take_profit_price="35000",
+        stop_loss_price="28000",
+        seed_open=_seed_gate_open,
+        seed_flat=_seed_gate_flat,
+        protective_count=_gate_protective_count,
+    ),
 )
 
 ORDER_TYPE_VENUES = (
@@ -304,6 +357,11 @@ ORDER_TYPE_VENUES = (
         name="bitget-linear-swap",
         connect=lambda mp: _connect_bitget(mp, frozenset()),
         instrument=_BITGET.BTC_USDT_SWAP,
+    ),
+    OrderTypeVenue(
+        name="gate-linear-swap",
+        connect=lambda mp: _connect_gate(mp, frozenset()),
+        instrument=_GATE.BTC_USDT_SWAP,
     ),
 )
 

@@ -183,6 +183,17 @@ class VenueBehavior:
         else:
             client.enable_demo_trading(True)
 
+    async def prepare_streams(self, client: Any) -> None:
+        """Run venue setup that must finish before stream channels subscribe.
+
+        The default does nothing. A venue whose private watch calls need
+        session state the watch itself cannot fetch — for example an account id
+        only visible in an authenticated REST payload — overrides this hook.
+        It runs after ``load_markets`` and only when the profile certifies
+        streams; a failure here must not fail the REST connection.
+        """
+        return None
+
     def position_protection_capability(
         self, instrument: Instrument
     ) -> PositionProtectionCapability:

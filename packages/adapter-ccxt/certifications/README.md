@@ -34,6 +34,7 @@ the venue environment.
 | Record | Profile | Status |
 | --- | --- | --- |
 | [okx-swap-linear.md](okx-swap-linear.md) | OKX linear swaps, demo, net account mode | `certified` |
+| [gate-swap-linear.md](gate-swap-linear.md) | Gate linear swaps, testnet, net account mode | `sandbox_validated` |
 | Kraken spot | Kraken spot, live | `candidate` (no record yet) |
 
 Kraken spot remains a `candidate` in the shipped allowlist and has no
@@ -149,7 +150,6 @@ venue advertises, not what this adapter certifies.
 | `extended` | swap | candidate (denied) |
 | `fmfwio` | spot, swap | candidate (denied) |
 | `foxbit` | spot | candidate (denied) |
-| `gate` | spot, swap, future, option | candidate (denied) |
 | `gateeu` | spot | candidate (denied) |
 | `gemini` | spot, swap | candidate (denied) |
 | `grvt` | swap | candidate (denied) |

@@ -45,9 +45,13 @@ def _bitget_demo_linear() -> ExchangeProfileKey:
     return ExchangeProfileKey("bitget", CcxtMarketType.SWAP, "linear", CcxtEnvironment.DEMO)
 
 
+def _gate_sandbox_linear() -> ExchangeProfileKey:
+    return ExchangeProfileKey("gate", CcxtMarketType.SWAP, "linear", CcxtEnvironment.SANDBOX)
+
+
 class TestShippedAllowlist:
     def test_default_registry_lists_the_reviewed_profiles(self) -> None:
-        assert len(DEFAULT_PROFILE_REGISTRY.profiles) == 2
+        assert len(DEFAULT_PROFILE_REGISTRY.profiles) == 3
 
         kraken = DEFAULT_PROFILE_REGISTRY.lookup(_kraken_spot())
         assert kraken is not None
@@ -68,6 +72,20 @@ class TestShippedAllowlist:
         assert okx.certifies(ProfileCapability.STREAMS)
         assert okx.account_modes == frozenset({"net"})
 
+        gate = DEFAULT_PROFILE_REGISTRY.lookup(_gate_sandbox_linear())
+        assert gate is not None
+        assert gate.status is CertificationStatus.SANDBOX_VALIDATED
+        assert gate.is_usable is True
+        assert gate.certifies(ProfileCapability.ORDER_TYPES)
+        assert gate.certifies(ProfileCapability.CLIENT_ORDER_ID)
+        assert gate.certifies(ProfileCapability.POSITION_IDENTITY)
+        assert gate.certifies(ProfileCapability.RECONCILIATION)
+        assert gate.certifies(ProfileCapability.MARKET_DATA)
+        assert gate.certifies(ProfileCapability.PROTECTION)
+        assert gate.certifies(ProfileCapability.TRAILING)
+        assert gate.certifies(ProfileCapability.STREAMS)
+        assert gate.account_modes == frozenset({"net"})
+
     def test_bitget_demo_linear_is_held_until_its_record_exists(self) -> None:
         assert DEFAULT_PROFILE_REGISTRY.lookup(_bitget_demo_linear()) is None
         with pytest.raises(UnsupportedProfileError, match="not reviewed"):
@@ -84,6 +102,27 @@ class TestShippedAllowlist:
     def test_okx_profile_denies_a_hedge_account(self) -> None:
         with pytest.raises(UnsupportedProfileError, match="does not permit"):
             resolve_profile(_okx_demo_linear(), account_mode="hedge")
+
+    def test_gate_sandbox_linear_profile_resolves(self) -> None:
+        profile = resolve_profile(_gate_sandbox_linear(), account_mode="net")
+        assert profile.status is CertificationStatus.SANDBOX_VALIDATED
+
+    def test_gate_profile_denies_a_hedge_account(self) -> None:
+        with pytest.raises(UnsupportedProfileError, match="does not permit"):
+            resolve_profile(_gate_sandbox_linear(), account_mode="hedge")
+
+    @pytest.mark.parametrize(
+        "key",
+        [
+            ExchangeProfileKey("gate", CcxtMarketType.SWAP, "linear"),
+            ExchangeProfileKey("gate", CcxtMarketType.SWAP, "linear", CcxtEnvironment.DEMO),
+            ExchangeProfileKey("gate", CcxtMarketType.SWAP, "linear", CcxtEnvironment.LIVE),
+            ExchangeProfileKey("gate", CcxtMarketType.SPOT, environment=CcxtEnvironment.SANDBOX),
+        ],
+    )
+    def test_unreviewed_gate_profiles_are_denied(self, key: ExchangeProfileKey) -> None:
+        with pytest.raises(UnsupportedProfileError, match="not reviewed"):
+            resolve_profile(key)
 
     @pytest.mark.parametrize(
         "key",

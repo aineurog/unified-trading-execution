@@ -19,6 +19,7 @@ protective order is not a user order and never enters the order mirror.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
@@ -563,3 +564,178 @@ def _bitget_uta_attachment(
             "only market execution on trigger is supported"
         )
     return TpSlAttachment(trigger_price=trigger)
+
+
+# ---------------------------------------------------------------------------
+# Gate linear swap position protection (owned price_orders trigger legs)
+# ---------------------------------------------------------------------------
+#
+# Gate has no position TP/SL endpoint on the unified path. Protection is two
+# ordinary ``price_orders`` trigger orders per position — a stop leg and a
+# take profit leg — each reduce only at market on trigger, owned through a
+# deterministic ``t-ute<hash>`` client id so reads and clears survive a
+# restart without local state.
+
+_GATE_PROTECTION_TEXT_PREFIX = "t-ute"
+_GATE_POSITION_HASH_CHARS = 12
+_GATE_CONTENT_HASH_CHARS = 8
+# ``t-ute`` + 12 lowercase hex + side mask + 8 lowercase hex. Regular client
+# ids are base64url and could share the prefix, so only the full shape counts.
+_GATE_PROTECTION_ID_PATTERN = re.compile(
+    rf"^{_GATE_PROTECTION_TEXT_PREFIX}[0-9a-f]{{{_GATE_POSITION_HASH_CHARS}}}"
+    rf"[ts][0-9a-f]{{{_GATE_CONTENT_HASH_CHARS}}}$"
+)
+_GATE_BASIS_PRICE_TYPES: dict[TrailingBasis, int] = {
+    TrailingBasis.LAST: 0,
+    TrailingBasis.MARK: 1,
+}
+_GATE_PRICE_TYPE_BASES: dict[int, TrailingBasis] = {
+    value: key for key, value in _GATE_BASIS_PRICE_TYPES.items()
+}
+_GATE_MASK_TAKE_PROFIT = "t"
+_GATE_MASK_STOP_LOSS = "s"
+_GATE_ID_MASK_INDEX = len(_GATE_PROTECTION_TEXT_PREFIX) + _GATE_POSITION_HASH_CHARS
+
+
+def gate_protection_text(entry: Mapping[str, object]) -> str | None:
+    """Return the raw ``text`` a Gate order or trade entry carries, if any."""
+    candidate = entry.get("clientOrderId")
+    if isinstance(candidate, str) and candidate.strip():
+        return candidate.strip()
+    info = entry.get("info")
+    if isinstance(info, Mapping):
+        initial = info.get("initial")
+        if isinstance(initial, Mapping):
+            initial_text = initial.get("text")
+            if isinstance(initial_text, str) and initial_text.strip():
+                return initial_text.strip()
+        raw_text = info.get("text")
+        if isinstance(raw_text, str) and raw_text.strip():
+            return raw_text.strip()
+    return None
+
+
+def gate_is_protection_text(candidate: str | None) -> bool:
+    """Whether a raw ``text`` value belongs to the adapter's protection scheme."""
+    return (
+        isinstance(candidate, str) and _GATE_PROTECTION_ID_PATTERN.fullmatch(candidate) is not None
+    )
+
+
+def gate_protection_prefix(position_id: str) -> str:
+    """Return the ``text`` prefix marking orders owned for one Gate position."""
+    if not position_id or not position_id.strip():
+        raise ValueError("position_id must be a non empty string")
+    digest = hashlib.sha256(position_id.encode("utf-8")).hexdigest()
+    return f"{_GATE_PROTECTION_TEXT_PREFIX}{digest[:_GATE_POSITION_HASH_CHARS]}"
+
+
+def gate_protection_client_order_ids(
+    position_id: str,
+    *,
+    take_profit_price: str | None = None,
+    stop_loss_price: str | None = None,
+    take_profit_type: str | None = None,
+    stop_loss_type: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Return the ``text`` ids for one position's two protective price orders.
+
+    Each side gets a deterministic id carrying the position prefix, a side
+    mask, and a hash of that side's trigger content, so an unchanged request
+    stays idempotent and a reprice gets fresh ids. Both stay under Gate's
+    28 character ``text`` cap.
+    """
+    prefix = gate_protection_prefix(position_id)
+    take_profit_id = stop_loss_id = None
+    if take_profit_price is not None:
+        content = f"tp={take_profit_price}|tpType={take_profit_type or ''}"
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        take_profit_id = f"{prefix}{_GATE_MASK_TAKE_PROFIT}{digest[:_GATE_CONTENT_HASH_CHARS]}"
+    if stop_loss_price is not None:
+        content = f"sl={stop_loss_price}|slType={stop_loss_type or ''}"
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        stop_loss_id = f"{prefix}{_GATE_MASK_STOP_LOSS}{digest[:_GATE_CONTENT_HASH_CHARS]}"
+    if take_profit_id is None and stop_loss_id is None:
+        raise ValueError("at least one protective side is required")
+    return take_profit_id, stop_loss_id
+
+
+def is_gate_protection_entry(entry: Mapping[str, object], *, position_id: str) -> bool:
+    """Whether *entry* is one of the adapter's protective orders for *position_id*."""
+    text = gate_protection_text(entry)
+    return (
+        gate_is_protection_text(text)
+        and text is not None
+        and text.startswith(gate_protection_prefix(position_id))
+    )
+
+
+def gate_trigger_price_type(basis: TrailingBasis | None) -> int | None:
+    """Return the Gate ``price_type`` for a basis, or ``None`` to use the default."""
+    if basis is None:
+        return None
+    price_type = _GATE_BASIS_PRICE_TYPES.get(basis)
+    if price_type is None:
+        raise PlatformError(f"Gate trigger basis {basis.value!r} is not supported")
+    return price_type
+
+
+def parse_gate_protection_entry(entry: Mapping[str, object]) -> ParsedProtection:
+    """Read one owned Gate protective price order.
+
+    The side mask inside the deterministic ``text`` id says whether the leg is
+    the take profit or the stop loss; the trigger block carries the price,
+    rule, and ``price_type``. A limit execution price is rejected because the
+    adapter only places market on trigger legs.
+    """
+    info = entry.get("info")
+    if not isinstance(info, Mapping):
+        raise PlatformError("Gate protective order is missing its raw payload")
+    trigger = info.get("trigger")
+    if not isinstance(trigger, Mapping):
+        raise PlatformError("Gate protective order is missing its trigger block")
+
+    text = gate_protection_text(entry)
+    if not gate_is_protection_text(text):
+        raise PlatformError(f"Gate protective order has an unreadable client id: {text!r}")
+    assert text is not None
+    mask = text[_GATE_ID_MASK_INDEX]
+    if mask not in (_GATE_MASK_TAKE_PROFIT, _GATE_MASK_STOP_LOSS):
+        raise PlatformError(f"Gate protective order has an unreadable side mask: {text!r}")
+
+    unified_price = entry.get("price")
+    initial = info.get("initial")
+    initial_price = initial.get("price") if isinstance(initial, Mapping) else None
+    if (unified_price not in (None, "")) or initial_price not in (None, "", "0"):
+        raise PlatformError(
+            "Gate protective order uses a limit execution price; "
+            "only market on trigger is supported"
+        )
+
+    raw_price = trigger.get("price")
+    price = _positive_decimal(raw_price, "trigger price")
+    basis = _gate_basis(trigger.get("price_type"))
+    attachment = TpSlAttachment(trigger_price=price)
+    if mask == _GATE_MASK_TAKE_PROFIT:
+        return ParsedProtection(
+            take_profit=attachment,
+            stop_loss=None,
+            take_profit_basis=basis,
+            stop_loss_basis=None,
+        )
+    return ParsedProtection(
+        take_profit=None,
+        stop_loss=attachment,
+        take_profit_basis=None,
+        stop_loss_basis=basis,
+    )
+
+
+def _gate_basis(value: object) -> TrailingBasis | None:
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
+    try:
+        price_type = int(value)
+    except (TypeError, ValueError):
+        return None
+    return _GATE_PRICE_TYPE_BASES.get(price_type)

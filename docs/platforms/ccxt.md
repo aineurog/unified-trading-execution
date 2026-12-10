@@ -17,11 +17,18 @@ an exact reviewed profile, and the profile must be usable.
     the adapter refuses to construct a client for it by default. Promotion in
     the shipped allowlist waits for venue validation.
 
-    The second reviewed profile is OKX linear swaps in the demo environment,
-    recorded as `certified` after the recorded demo conformance runs for
-    streams, position protection, and synthetic trailing. It is usable only
-    against the OKX demo environment and only in net account mode. Do not point
-    this adapter at live funds.
+    The second entry in the shipped allowlist is OKX linear swaps in the demo
+    environment, recorded as `certified` after the recorded demo conformance
+    runs for streams, position protection, and synthetic trailing. It is usable
+    only against the OKX demo environment and only in net account mode. Do not
+    point this adapter at live funds.
+
+    The third entry in the shipped allowlist is Gate linear swaps on the venue
+    testnet, recorded as `sandbox_validated` after the recorded testnet
+    conformance runs. It is usable only against the Gate testnet and only in
+    net account mode. Position and balance streams are subscribed but publish
+    nothing by design, and trigger orders are covered by REST reconcile rather
+    than streams; see the certification record for the full evidence.
 
 ## Installation
 
@@ -75,12 +82,13 @@ The features are `order_types`, `client_order_id`, `position_identity`,
 Certification is per feature: a profile can certify orders and market data while
 leaving protection or streams unsupported.
 
-The shipped allowlist contains two entries:
+The shipped allowlist contains three entries:
 
 | Profile | Status | Usable |
 | --- | --- | --- |
 | Kraken spot, live | `candidate` | No |
 | OKX linear swaps, demo, net account mode | `certified` | Yes |
+| Gate linear swaps, sandbox (testnet), net account mode | `sandbox_validated` | Yes |
 
 Because a `candidate` profile is denied, this raises:
 
@@ -179,7 +187,8 @@ points, so a venue module holds its overrides and nothing else.
 Bindings live in one static map in
 `unified_trading_execution/ccxt/venues/__init__.py`. The reviewed profiles
 bind Kraken spot to `KrakenSpotBehavior`, OKX linear swap to
-`OkxLinearSwapBehavior`, and Bitget linear swap to `BitgetLinearSwapBehavior`.
+`OkxLinearSwapBehavior`, Bitget linear swap to `BitgetLinearSwapBehavior`, and
+Gate linear swap to `GateLinearSwapBehavior`.
 A profile with no entry keeps the unified default in `venues/base.py`, which is
 the generic path every venue starts from.
 
@@ -303,6 +312,11 @@ than a separate URL. The adapter calls `set_sandbox_mode` for the demo profile
 and does not apply the generic URL check. OKX provides only a demo environment,
 so a `sandbox` profile for OKX is rejected.
 
+Gate provides only a testnet, reached through `set_sandbox_mode` against
+`api-testnet.gateapi.io` with private streams on `wss://ws-testnet.gate.com`.
+A `sandbox` profile is the only Gate profile that is not live; `live` is not
+shipped and would need its own review.
+
 ## Capability matrix
 
 The capability matrix is the runtime source of truth for what a profile can
@@ -376,7 +390,7 @@ only market execution on trigger is accepted. Every remaining trigger is checked
 against a fresh quote before the current protection is cancelled, so a stop on
 the wrong side of the market is refused while the position keeps its orders
 instead of being left unprotected. The trigger basis may be `last` or `mark`.
-The recorded `--protection` demo run certifies `PROTECTION` for the shipped
+The recorded `--protection` demo run certifies `PROTECTION` for the OKX
 profile.
 
 Synthetic trailing runs on top of that protection with no OKX specific adapter
@@ -390,10 +404,39 @@ because its lifecycle is not proven. The recorded `--trailing` demo run
 certifies `TRAILING`, and the matrix reports it because the profile now certifies
 both protection and trailing.
 
-Every other reviewed profile has no proven set, get, and clear behavior: calls
-to the protection methods raise `NotImplementedError` instead of reporting a
-false absence. Native position scoped trailing is unsupported for every reviewed
-profile, and synthetic trailing is reported only after protection is certified.
+### Gate linear swap testnet capability answer
+
+| Capability | Gate linear swaps today |
+| --- | --- |
+| Order types | `MARKET`, `LIMIT`, `STOP`, `STOP_LIMIT` |
+| Client order ID | Round trips through `text` as `t-` plus base64url of the UUID bytes |
+| Position identity | One entry per venue leg from `open_time`, net mode only |
+| Reconciliation | Balances, open orders in both order spaces, fills, trigger joins, restart backfill |
+| Market data | Ticker and candles |
+| Position protection | Certified: the recorded `--protection` run exercised set, read back, side preservation, and clear |
+| Native trailing | Explicitly unsupported |
+| Synthetic trailing | Certified: the recorded `--trailing` run ratcheted the stop and preserved the take profit |
+| Private streams | Certified for orders and fills; positions and balance subscribed but publish nothing by design |
+
+Gate trigger orders (`STOP`, `STOP_LIMIT`) live in a separate `price_orders`
+space. Open and history listings read both spaces. A fired trigger spawns a
+child order in the regular space, and the child trade carries
+`text='ao-<parent id>'`; the fill joins through the known order maps, or through
+a direct `fetch_order` read of the finished price order when the parent is not
+known. A finished listing that exposes `info.trade_id` serves as the last
+fallback. After a restart with no session state, the fill backfill falls back to
+the settle scoped trades listing, proven by the recorded `--restart-backfill`
+testnet run.
+
+Profiles without a proven set, get, and clear behavior — Kraken spot and Bitget
+linear swaps — raise `NotImplementedError` instead of reporting a false
+absence. Gate linear swaps implement the protection lifecycle as owned trigger
+orders and certify `PROTECTION` and `TRAILING` from the recorded testnet runs:
+set, read back, side preservation, clear, and a trailing ratchet that preserves
+the take profit. Native position scoped trailing is unsupported for every
+reviewed profile; synthetic trailing is reported when the profile certifies
+protection and trailing and the protection can set a stop while preserving the
+unmentioned side.
 On spot, `fetch_positions()` returns an empty list without a venue call, because
 spot holdings carry no entry price or position lifetime and reconcile as
 balances.
@@ -464,6 +507,24 @@ them. Instruments are reported by contract value, and the exact `ctVal` is
 carried as the instrument multiplier. Integral and fractional contract sizes
 both map; no market is skipped because its size is not a whole number.
 
+### Gate linear swap order types and time in force
+
+| Unified order type | CCXT payload | Parameters | Allowed time in force |
+| --- | --- | --- | --- |
+| `MARKET` | `market` | `clientOrderId` | `GTC` |
+| `LIMIT` | `limit` with `price` | `clientOrderId`, `timeInForce` for non `GTC` | `GTC`, `IOC` |
+| `STOP` | trigger order on `price_orders` | `clientOrderId`, `triggerPrice` | `GTC` |
+| `STOP_LIMIT` | trigger limit on `price_orders` | `clientOrderId`, `triggerPrice` | `GTC` |
+
+Gate futures `tif` supports `gtc`, `ioc`, and `poc` only, so `FOK` is rejected
+before any venue call. `reduce_only` is forwarded for closing legs. `STOP` and
+`STOP_LIMIT` route through Gate's `price_orders` endpoints with
+`params.trigger=True`; the trigger listing is a separate order space that open
+and history reads combine with the regular one. A fired trigger spawns a child
+order in the regular space whose fill joins through the `ao-` child text and a
+direct `fetch_order` parent read. Trigger orders report `GTC` on read back
+because the spawned child executes IOC at market.
+
 ### Rejected order features
 
 The Kraken spot profile rejects these rather than approximating them:
@@ -483,6 +544,12 @@ Each raises `UnsupportedOrderTypeError` before any venue call. A rejected OKX
 submission that the venue returns as an order object with a non zero `sCode`
 raises `InvalidOrderError` with the venue message.
 
+The Gate linear swap profile rejects:
+
+- `position_id` targeting: the profile is net account mode only.
+- Order level `take_profit` or `stop_loss` attachments.
+- Any time in force outside the table above.
+
 ### Client order IDs
 
 Kraken accepts a dashed or plain UUID verbatim, or free text of at most 18
@@ -494,6 +561,13 @@ OKX caps `clOrdId` and `algoClOrdId` at 32 alphanumeric characters, so the
 adapter sends the core dashed UUID without its dashes. Regular orders use
 `clOrdId`; trigger orders use `algoClOrdId`. A venue echo is rewritten back to
 the dashed UUID. Free text is rejected rather than truncated.
+
+Gate caps the order `text` field at 28 characters and requires a `t-` prefix;
+ccxt adds the prefix only when the value does not already start with `t`. The
+adapter sends `t-` plus the URL-safe base64 of the UUID's 16 raw bytes. The
+encoding is reversible: a venue echo is rewritten back to the dashed UUID, and
+anything else is returned verbatim. Free text is rejected rather than
+truncated.
 
 ### Modify and cancel
 
@@ -507,7 +581,9 @@ call.
 `cancel_order` cancels by client order ID and re-queries the order so the result
 carries the venue's own fill values. Kraken cancels through its `cl_ord_id`
 field. OKX needs the market symbol and whether the order is a trigger order,
-which the adapter remembers from submission or reads from the listing.
+which the adapter remembers from submission or reads from the listing. Gate
+cancellation resolves the order across both the regular and trigger order
+spaces.
 
 ### Submission recovery
 
@@ -523,6 +599,10 @@ client id using the remembered symbol and trigger flag, then scans open, closed,
 and canceled listings for both order kinds. A submission older than the seven day
 window resolves as indeterminate, not absent. Any lookup failure raises, so an
 incomplete search is never reported as absence.
+
+A Gate lookup scans the regular and trigger order spaces, open listings first
+and then finished history, using the remembered symbol and trigger flag when
+present. Listings page with the venue `offset`/`limit` parameters.
 
 `fetch_platform_order_snapshot` returns a snapshot only when the echoed client
 order ID proves the entry belongs to this submission. Core uses it after an
@@ -540,20 +620,30 @@ fills = await engine.fetch_fills()
 
 - **Positions** are one entry per venue leg on derivatives. A spot profile
   returns an empty list without a venue call. An OKX position read asks for the
-  swap instrument family explicitly, which the venue requires.
+  swap instrument family explicitly, which the venue requires. A Gate leg id
+  derives from the raw `open_time` field (`symbol:side:open_time_ms`); the REST
+  `id` is a constant shared across contracts by margin tier and cannot identify
+  a leg.
 - **Balances** are keyed by currency.
 - **Open orders** are keyed by client order ID where the venue echoes it. An
   order with no client order ID is keyed under a namespaced venue id so core's
   orphan policy sees it instead of losing it. A protection order this profile
   cannot represent is skipped and logged. OKX open orders combine the regular
   and trigger listings and page with the venue `after` order id cursor; a page
-  that makes no progress raises instead of returning a partial listing.
+  that makes no progress raises instead of returning a partial listing. Gate
+  open orders likewise combine the regular and `price_orders` trigger spaces
+  and page with the venue `offset`/`limit` parameters.
 - **Fills** are grouped by the client order ID they join to. Kraken trades carry
   the venue order id but not the client order ID, so fills join through open and
   closed order snapshots from the same pass. OKX fires a trigger into a child
   order, so its fills join through the child's `linkedAlgoOrd` and the algo id
-  listing. Unjoined trades keep a namespaced venue key and still reconcile by
-  `platform_fill_id`.
+  listing. Gate fires a trigger into a child order in the regular space; the
+  child trade carries `text='ao-<parent order id>'`, which joins through the
+  known order maps or a direct `fetch_order` read of the finished price order,
+  with `info.trade_id` on a finished listing as the last fallback. After a
+  restart with no session state the trades listing falls back to the settle
+  scoped unfiltered call. Unjoined trades keep a namespaced venue key and
+  still reconcile by `platform_fill_id`.
 
 Reads page through the venue with a bounded page budget. A malformed entry is
 skipped and logged rather than aborting the whole snapshot.
@@ -580,11 +670,23 @@ Private streams are implemented behind evidence, not assumed. A profile turns
 them on only when it certifies `STREAMS`; the adapter then builds the client
 from `ccxt.pro` instead of `ccxt.async_support`. A profile without that evidence
 stays on the REST client and reports stream methods as unavailable. OKX linear
-swaps in the demo environment certify `STREAMS` after the recorded demo run, so
-that profile builds `ccxt.pro`; other shipped profiles stay on the REST client.
-The OKX demo conformance harness validates the supervisor with `--streams`, the
-position protection contract with `--protection`, and synthetic trailing with
-`--trailing`.
+swaps in the demo environment and Gate linear swaps on the testnet certify
+`STREAMS`, so those profiles build `ccxt.pro`; other shipped profiles stay on
+the REST client. The OKX demo conformance harness validates the supervisor with
+`--streams`, the position protection contract with `--protection`, and
+synthetic trailing with `--trailing`.
+
+Gate streams carry documented limitations recorded in its certification
+record. Order and fill channels (`futures.orders`, `futures.usertrades`)
+deliver live. The `futures.positions` channel pushes deltas with no
+`open_time` or position id, so every delta is dropped rather than fabricate
+leg identity; REST `fetch_positions` stays authoritative. The
+`futures.balances` channel reports absolute totals and a change per event but
+never `free`/`available`, and margin locks produce no message, so entries
+normalize to empty and REST `fetch_balance` stays authoritative. Trigger
+orders live on `futures.autoorders`, which is not subscribed; a resting
+trigger's lifecycle is covered by REST reconcile, proven by the recorded
+`--trigger-fire` and `--restart-backfill` runs.
 
 The supervisor runs one task per channel the pinned class exposes:
 
@@ -670,20 +772,31 @@ truncated message cross the boundary.
 
 - No shipped profile is enabled for live funds. Kraken spot is a `candidate`.
   OKX linear swaps are usable only in the demo environment and only in net
-  account mode, and are certified after the recorded demo runs.
+  account mode, and are certified after the recorded demo runs. Gate linear
+  swaps are usable only on the venue testnet and only in net account mode,
+  recorded as `sandbox_validated`.
 - Position protection is certified for OKX linear swaps in a net account by the
-  recorded demo run. Every other reviewed profile is unsupported.
+  recorded demo run and for Gate linear swaps by the recorded testnet
+  `--protection` run. Every other reviewed profile is unsupported.
 - Native position scoped trailing is unsupported. Synthetic trailing is
-  certified over the OKX owned protection, and the matrix reports it because the
-  profile certifies both protection and trailing.
+  certified over the OKX and Gate owned protection, and the matrix reports it
+  because both profiles certify protection and trailing.
+- Fill backfill after a restart falls back to the settle scoped trades listing
+  only when the adapter knows no symbols. If another symbol still has a
+  position or open order, a fill for a symbol that closed while the adapter was
+  down can be missed in the fill record and trigger order status. Position and
+  balance reconciliation still heal the stored state.
 - Private streams run only for a profile that certifies `STREAMS`. OKX linear
-  swaps in the demo environment certify it; other shipped profiles do not.
-  Streams never downgrade silently to polling.
+  swaps in the demo environment and Gate linear swaps on the testnet certify
+  it; other shipped profiles do not. Streams never downgrade silently to
+  polling. Gate position and balance channels are subscribed but publish
+  nothing by design, and its trigger orders are covered by REST reconcile
+  rather than streams.
 - Symbol resolution is exact. Unknown, inactive, and ambiguous markets are
   rejected; the adapter does not guess a market from a similar name.
-- Only Kraken spot and OKX linear swap order mapping is reviewed. Any other
-  exchange or market family is rejected until its own mapping is documented and
-  tested.
+- Only Kraken spot, OKX linear swap, and Gate linear swap order mapping is
+  reviewed. Any other exchange or market family is rejected until its own
+  mapping is documented and tested.
 - `oanda` and `polymarket` are excluded from CCXT use, and tuples already served
   by a native adapter are rejected.
 

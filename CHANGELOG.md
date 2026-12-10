@@ -18,12 +18,25 @@ versioning once it reaches a stable API.
   client order ID round trip; instrument metadata; balances; open orders;
   fills; submission recovery; ticker and candle reads; and string based numeric
   fidelity.
-- Second reviewed profile for OKX linear swaps in the demo environment, net
-  account mode, recorded as `certified` after passing demo conformance runs. Trigger orders route through the algo endpoint with an algo client order
-  id; open orders page with the venue `after` cursor; recovery honours the seven
-  day history window; and a fired trigger joins its fill through
-  `linkedAlgoOrd`. Evidence lives at
+- Second entry in the shipped allowlist for OKX linear swaps in the demo
+  environment, net account mode, recorded as `certified` after passing demo
+  conformance runs. Trigger orders route through the algo endpoint with an algo
+  client order id; open orders page with the venue `after` cursor; recovery
+  honours the seven day history window; and a fired trigger joins its fill
+  through `linkedAlgoOrd`. Evidence lives at
   `packages/adapter-ccxt/certifications/okx-swap-linear.md`.
+- Third entry in the shipped allowlist for Gate linear swaps on the venue
+  testnet, net account mode, recorded as `sandbox_validated` after passing
+  testnet conformance runs. Trigger orders route through `price_orders`; client
+  order ids round trip through a reversible `t-` plus base64url `text` encoding;
+  position legs derive identity from the venue `open_time`; open orders and
+  history combine the regular and trigger spaces and page with `offset`/
+  `limit`; and fills backfill through the settle scoped trades listing after a
+  restart. Position protection and synthetic trailing are certified from the
+  recorded `--protection` and `--trailing` runs. Streams certify order and fill
+  channels while position and balance channels stay subscribed but publish
+  nothing by design, and trigger orders are covered by REST reconcile only.
+  Evidence lives at `packages/adapter-ccxt/certifications/gate-swap-linear.md`.
 - A capability matrix that enables a feature only when the profile certifies
   it and the implementation serves it. Denied and stale profiles enable
   nothing, and no feature is inferred from CCXT `has` flags.

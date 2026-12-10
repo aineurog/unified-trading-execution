@@ -146,6 +146,51 @@ def bitget_position_leg_id(entry: Mapping[str, object]) -> str | None:
     return f"{symbol}:{side}:{created}"
 
 
+def gate_position_leg_id(entry: Mapping[str, object]) -> str | None:
+    """Return the derived leg id for a Gate USDT-M position entry, or ``None``.
+
+    Gate reports no unified position id (``parse_position`` hardcodes it to
+    ``None``), so the leg is identified by contract, side, and the venue open
+    time CCXT maps to ``timestamp`` — the same lifetime qualification Bitget
+    UTA uses. A stream entry without ``timestamp`` yields ``None`` and is
+    dropped downstream rather than guessed.
+    """
+    symbol = entry.get("symbol")
+    side = entry.get("side")
+    opened = _timestamp_ms_raw(entry.get("timestamp"))
+    if (
+        not isinstance(symbol, str)
+        or not symbol.strip()
+        or side not in ("long", "short")
+        or opened is None
+    ):
+        return None
+    return f"{symbol}:{side}:{opened}"
+
+
+def apply_gate_position_identity(position: Position, entry: Mapping[str, object]) -> Position:
+    """Return *position* with the Gate derived leg id when the venue omits one."""
+    position_id = position.position_id
+    if position_id is None:
+        position_id = gate_position_leg_id(entry)
+    if position_id == position.position_id:
+        return position
+    return replace(position, position_id=position_id)
+
+
+def _timestamp_ms_raw(value: object) -> int | None:
+    """Return a CCXT millisecond timestamp as ``int``, or ``None``."""
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    if not isinstance(value, (int, float, str)):
+        return None
+    try:
+        milliseconds = int(value)
+    except (TypeError, ValueError):
+        return None
+    return milliseconds if milliseconds > 0 else None
+
+
 def apply_bitget_position_identity(position: Position, entry: Mapping[str, object]) -> Position:
     """Return *position* with Bitget UTA identity fields filled in.
 

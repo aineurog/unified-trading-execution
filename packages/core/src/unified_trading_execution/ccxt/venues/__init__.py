@@ -21,6 +21,7 @@ from unified_trading_execution.ccxt.profiles import (
 )
 from unified_trading_execution.ccxt.venues.base import VenueBehavior
 from unified_trading_execution.ccxt.venues.bitget import BitgetLinearSwapBehavior
+from unified_trading_execution.ccxt.venues.gate import GateLinearSwapBehavior
 from unified_trading_execution.ccxt.venues.kraken import KrakenSpotBehavior
 from unified_trading_execution.ccxt.venues.okx import OkxLinearSwapBehavior
 
@@ -35,6 +36,9 @@ VENUE_BEHAVIORS: Mapping[ExchangeProfileKey, type[VenueBehavior]] = {
     ExchangeProfileKey(
         "bitget", CcxtMarketType.SWAP, "linear", CcxtEnvironment.DEMO
     ): BitgetLinearSwapBehavior,
+    ExchangeProfileKey(
+        "gate", CcxtMarketType.SWAP, "linear", CcxtEnvironment.SANDBOX
+    ): GateLinearSwapBehavior,
 }
 
 
