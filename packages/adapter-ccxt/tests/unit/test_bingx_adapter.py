@@ -4,7 +4,7 @@ The fake reproduces the shape the adapter depends on: regular and trigger
 orders share one listing selected only by symbol, the venue derives the order
 type from ``stopPrice``/``price`` so the raw ``info.type`` is authoritative,
 the client id echoes as ``clientOrderID``/``clientOrderId`` in 32 hex form,
-position protection is owned reduce-only trigger legs carrying deterministic
+position protection is owned reduce only trigger legs carrying deterministic
 ``ute<hash>`` ids bound through ``stopLossPrice``/``takeProfitPrice``, and
 positions report a real ``positionId``.
 """

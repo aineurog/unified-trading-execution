@@ -22,9 +22,9 @@ BingX specifics this pass is shaped around:
   and carries a ``triggerOrderId`` backlink; the parent reports the
   ``TRIGGERED`` terminal state (mapped to FILLED) and
   ``fetch_order(parent)`` resolves to the child;
-* position protection is two owned reduce-only trigger orders per
+* position protection is two owned reduce only trigger orders per
   position carrying deterministic ``ute<hash>`` client ids placed through
-  the position-bound ``stopLossPrice``/``takeProfitPrice`` params, so the
+  the position bound ``stopLossPrice``/``takeProfitPrice`` params, so the
   protection pass exercises set, read-back, side preservation, and clear;
   native attached TPSL was probed and rejected — it leaves no readable
   post-fill surface;
@@ -1516,7 +1516,7 @@ async def _restart_backfill_pass(
 ) -> None:
     """Prove fills backfill on a fresh adapter with an empty book.
 
-    Phase one opens a long and rests a reduce-only sell stop just below the
+    Phase one opens a long and rests a reduce only sell stop just below the
     market, then disconnects before the venue is expected to resolve it.
     Phase two connects a brand-new adapter with no order refs, hints, or
     open orders and polls ``fetch_fills`` until the fired child's

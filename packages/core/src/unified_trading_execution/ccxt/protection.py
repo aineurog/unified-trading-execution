@@ -747,7 +747,7 @@ def _gate_basis(value: object) -> TrailingBasis | None:
 #
 # BingX has no position TPSL object; position rows carry no protection
 # fields. Protection is two ordinary trigger orders per position — a
-# ``STOP_MARKET`` leg and a ``TAKE_PROFIT_MARKET`` leg — each reduce-only at
+# ``STOP_MARKET`` leg and a ``TAKE_PROFIT_MARKET`` leg — each reduce only at
 # market on trigger, placed through the ``stopLossPrice``/``takeProfitPrice``
 # order params which the venue binds to the open position. Ownership is
 # marked by a deterministic ``ute<hash>`` client id so reads and clears

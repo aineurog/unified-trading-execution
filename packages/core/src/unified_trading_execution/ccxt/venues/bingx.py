@@ -5,9 +5,9 @@ Gate-style ``price_orders`` split — and reports a real ``positionId`` on
 every position, so no leg identity is derived. A resting trigger fires into
 a spawned child order that inherits the client order id and carries a
 ``triggerOrderId`` backlink; ``fetch_order`` on the parent resolves to the
-child, exactly like Gate. Position protection is two owned reduce-only
+child, exactly like Gate. Position protection is two owned reduce only
 trigger legs (``STOP_MARKET``/``TAKE_PROFIT_MARKET``) placed through the
-position-bound ``stopLossPrice``/``takeProfitPrice`` order params with
+position bound ``stopLossPrice``/``takeProfitPrice`` order params with
 deterministic ``ute<hash>`` client ids.
 
 Verified on the demo environment; see ``not_push/ccxt/BINGX_FINDINGS.md``.
@@ -432,7 +432,7 @@ class BingXLinearSwapBehavior(VenueBehavior):
         hint = adapter._order_hints.get(client_order_id)
         platform_id = adapter._order_refs.get(client_order_id)
         if hint is not None and platform_id:
-            # The single-order endpoint serves every lifecycle state,
+            # The single order endpoint serves every lifecycle state,
             # including cancelled orders, so prefer it whenever the session
             # still knows the venue id and symbol.
             direct = await self._fetch_order_direct(
@@ -794,7 +794,7 @@ class BingXLinearSwapBehavior(VenueBehavior):
         symbols: list[str],
         since_ms: int | None,
     ) -> list[Mapping[str, object]]:
-        """Page the venue fill ledger into unified-shaped trade entries.
+        """Page the venue fill ledger into unified shaped trade entries.
 
         Each raw ``trade/fillHistory`` row is normalized to the fields
         ``translate_trade`` and the client-id join read: ``id`` from
@@ -884,7 +884,7 @@ class BingXLinearSwapBehavior(VenueBehavior):
         *,
         markets_by_id: Mapping[str, str],
     ) -> Mapping[str, object] | None:
-        """Return one fill-history row as a unified-shaped trade entry."""
+        """Return one fill history row as a unified shaped trade entry."""
         venue_symbol = row.get("symbol")
         symbol = markets_by_id.get(str(venue_symbol)) if isinstance(venue_symbol, str) else None
         if symbol is None:
@@ -1221,7 +1221,7 @@ class BingXLinearSwapBehavior(VenueBehavior):
     ) -> None:
         """Place the owned protective trigger orders for one position.
 
-        Each leg is a reduce-only market-on-trigger order bound to the open
+        Each leg is a reduce only market on trigger order bound to the open
         position through ``stopLossPrice``/``takeProfitPrice``; the venue
         derives the protective side opposite the position.
         """
