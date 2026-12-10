@@ -66,6 +66,7 @@ _CAPS = _load_test_module("test_capabilities")
 _OKX = _load_test_module("test_okx_protection")
 _BITGET = _load_test_module("test_bitget_adapter")
 _GATE = _load_test_module("test_gate_adapter")
+_BINGX = _load_test_module("test_bingx_adapter")
 
 SWAP = CcxtMarketType.SWAP
 DEMO = CcxtEnvironment.DEMO
@@ -81,6 +82,7 @@ KRAKEN_SPOT = Instrument(
 OKX_KEY = ExchangeProfileKey("okx", SWAP, "linear", DEMO)
 BITGET_KEY = ExchangeProfileKey("bitget", SWAP, "linear", DEMO)
 GATE_KEY = ExchangeProfileKey("gate", SWAP, "linear", SANDBOX)
+BINGX_KEY = ExchangeProfileKey("bingx", SWAP, "linear", DEMO)
 
 
 def _registry_for(key: ExchangeProfileKey) -> CcxtProfileRegistry:
@@ -264,6 +266,33 @@ async def _connect_gate(
     return adapter, recording.instances[0]
 
 
+async def _connect_bingx(
+    monkeypatch: pytest.MonkeyPatch,
+    capabilities: frozenset[ProfileCapability],
+) -> tuple[CcxtAdapter, Any]:
+    recording = _BINGX.RecordingFactory()
+    monkeypatch.setattr(ccxt_async, "bingx", recording)
+    registry = CcxtProfileRegistry(
+        (
+            ProfileCertification(
+                key=BINGX_KEY,
+                status=CertificationStatus.MOCK_TESTED,
+                capabilities=frozenset(capabilities),
+            ),
+        )
+    )
+    config = CcxtConfig(
+        "bingx",
+        market_type=SWAP,
+        subtype="linear",
+        environment=DEMO,
+        account_mode="net",
+    )
+    adapter = CcxtAdapter(config, profile_registry=registry)
+    await adapter.connect()
+    return adapter, recording.instances[0]
+
+
 async def _connect_kraken(monkeypatch: pytest.MonkeyPatch) -> tuple[CcxtAdapter, Any]:
     adapter = await _CAPS.connected(monkeypatch, market=_CAPS.SPOT_MARKET)
     return adapter, None
@@ -291,6 +320,18 @@ def _seed_gate_open(exchange: Any) -> None:
 
 def _seed_gate_flat(exchange: Any) -> None:
     exchange.positions = [_GATE.make_position(contracts=0)]
+
+
+def _seed_bingx_open(exchange: Any) -> None:
+    exchange.positions = [_BINGX.make_position()]
+
+
+def _seed_bingx_flat(exchange: Any) -> None:
+    exchange.positions = [_BINGX.make_position(contracts=0, side=None)]
+
+
+def _bingx_protective_count(exchange: Any) -> int:
+    return sum(1 for entry in exchange.live.values() if _BINGX.is_protection(entry))
 
 
 def _gate_protective_count(exchange: Any) -> int:
@@ -344,6 +385,17 @@ PROTECTED_VENUES = (
         seed_flat=_seed_gate_flat,
         protective_count=_gate_protective_count,
     ),
+    ProtectedVenue(
+        name="bingx-linear-swap",
+        connect=_connect_bingx,
+        instrument=_BINGX.BTC_USDT_SWAP,
+        position_id=_BINGX.POSITION_ID,
+        take_profit_price="35000",
+        stop_loss_price="28000",
+        seed_open=_seed_bingx_open,
+        seed_flat=_seed_bingx_flat,
+        protective_count=_bingx_protective_count,
+    ),
 )
 
 ORDER_TYPE_VENUES = (
@@ -362,6 +414,11 @@ ORDER_TYPE_VENUES = (
         name="gate-linear-swap",
         connect=lambda mp: _connect_gate(mp, frozenset()),
         instrument=_GATE.BTC_USDT_SWAP,
+    ),
+    OrderTypeVenue(
+        name="bingx-linear-swap",
+        connect=lambda mp: _connect_bingx(mp, frozenset()),
+        instrument=_BINGX.BTC_USDT_SWAP,
     ),
 )
 

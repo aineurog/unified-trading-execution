@@ -71,7 +71,6 @@ from unified_trading_execution.ccxt.streams import (
     StreamDeduplicator,
     StreamSupervisor,
     balances_from_stream,
-    fill_from_stream,
     mapping_entries,
     utc_now,
 )
@@ -549,6 +548,7 @@ class CcxtAdapter(Adapter):
         response = await self._call("fetch_balance", lambda: client.fetch_balance())
         if not isinstance(response, Mapping):
             raise PlatformError("CCXT fetch_balance did not return a mapping")
+        response = self._behavior.normalize_balance_response(response)
         return parse_balances(response, updated_at=datetime.now(UTC))
 
     async def fetch_open_orders(self) -> dict[str, OrderRecord]:
@@ -772,10 +772,12 @@ class CcxtAdapter(Adapter):
             getattr(client, "watch_my_trades", None)
         ):
             return ()
-        channels = [
-            StreamChannel("orders", lambda: client.watch_orders(), self._handle_order_payload),
-            StreamChannel("fills", lambda: client.watch_my_trades(), self._handle_fill_payload),
-        ]
+        # Balance subscribes first: on venues whose private channels share one
+        # subscription hash (e.g. BingX ``swap:private``), a balance watch
+        # registered after the order watches can stall forever — verified on
+        # the BingX demo where ``watch_balance`` only delivers when it is the
+        # first subscriber.
+        channels: list[StreamChannel] = []
         if callable(getattr(client, "watch_balance", None)):
             channels.append(
                 StreamChannel(
@@ -784,6 +786,12 @@ class CcxtAdapter(Adapter):
                     self._handle_balance_payload,
                 )
             )
+        channels.extend(
+            [
+                StreamChannel("orders", lambda: client.watch_orders(), self._handle_order_payload),
+                StreamChannel("fills", lambda: client.watch_my_trades(), self._handle_fill_payload),
+            ]
+        )
         if self._config.profile_key.market_type is not CcxtMarketType.SPOT and callable(
             getattr(client, "watch_positions", None)
         ):
@@ -844,7 +852,7 @@ class CcxtAdapter(Adapter):
                 continue
             try:
                 client_order_id = self._behavior.resolve_fill_client_order_id(entry, id_map)
-                fill = fill_from_stream(
+                fill = self._behavior.translate_stream_fill(
                     entry, instrument=instrument, client_order_id=client_order_id
                 )
             except PlatformError:

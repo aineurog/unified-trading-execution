@@ -82,6 +82,16 @@ _GATE_TIME_IN_FORCE: dict[OrderType, frozenset[TimeInForce]] = {
     OrderType.STOP_LIMIT: frozenset({TimeInForce.GTC}),
 }
 
+# BingX trigger orders share the regular order space and carry no time in
+# force of their own; the spawned child executes at market, so only GTC is
+# honest for stops. Regular orders map time in force to the venue field.
+_BINGX_TIME_IN_FORCE: dict[OrderType, frozenset[TimeInForce]] = {
+    OrderType.MARKET: frozenset({TimeInForce.GTC}),
+    OrderType.STOP: frozenset({TimeInForce.GTC}),
+    OrderType.LIMIT: frozenset({TimeInForce.GTC, TimeInForce.IOC, TimeInForce.FOK}),
+    OrderType.STOP_LIMIT: frozenset({TimeInForce.GTC}),
+}
+
 _KRANKEN_STATUS: dict[str, OrderStatus] = {
     "pending": OrderStatus.PENDING,
     "pending_new": OrderStatus.PENDING,
@@ -128,6 +138,25 @@ _GATE_FINISH_AS: dict[str, OrderStatus] = {
     "cancelled": OrderStatus.CANCELLED,
     "canceled": OrderStatus.CANCELLED,
     "expired": OrderStatus.EXPIRED,
+    "failed": OrderStatus.REJECTED,
+}
+
+# BingX reports the raw lifecycle in ``info.status`` on REST rows and
+# ``info.X`` on stream pushes. ``TRIGGERED`` is the parent terminal state
+# after a trigger fires; the spawned child owns the fill from there, the
+# same terminal state Gate reports as ``succeeded``.
+_BINGX_STATUS: dict[str, OrderStatus] = {
+    "new": OrderStatus.OPEN,
+    "pending": OrderStatus.OPEN,
+    "working": OrderStatus.OPEN,
+    "running": OrderStatus.OPEN,
+    "partially_filled": OrderStatus.PARTIALLY_FILLED,
+    "filled": OrderStatus.FILLED,
+    "triggered": OrderStatus.FILLED,
+    "canceled": OrderStatus.CANCELLED,
+    "cancelled": OrderStatus.CANCELLED,
+    "expired": OrderStatus.EXPIRED,
+    "rejected": OrderStatus.REJECTED,
     "failed": OrderStatus.REJECTED,
 }
 
@@ -297,6 +326,36 @@ def _gate_id_key(value: str) -> str:
     return value
 
 
+def to_bingx_client_order_id(client_order_id: str) -> str:
+    """Return a BingX accepted ``clientOrderId`` for a unified client order ID.
+
+    BingX echoes ``clientOrderId`` verbatim on orders, fills, and streams, but
+    the swap endpoint caps it at 32 characters. A dashed UUID is sent as its
+    32 lowercase hex characters — reversible so a venue echo joins back to the
+    stored record after a restart. Free text is rejected rather than
+    truncated, because truncation would break the round trip on restart.
+    """
+    if _UUID_DASHED.fullmatch(client_order_id) or _UUID_PLAIN.fullmatch(client_order_id):
+        return client_order_id.replace("-", "").lower()
+    raise InvalidOrderError(
+        "BingX client_order_id must be a UUID; BingX accepts at most 32 "
+        "characters and the adapter never truncates an identifier"
+    )
+
+
+def from_bingx_client_order_id(candidate: str) -> str:
+    """Return the unified form of a BingX ``clientOrderId``.
+
+    A 32 character hex value is rewritten as the dashed UUID core issued, so a
+    venue echo joins back to the stored record. Anything else — including the
+    adapter's own ``ute<hash>`` protection ids — is left verbatim.
+    """
+    if _OKX_HEX.fullmatch(candidate):
+        text = candidate.lower()
+        return f"{text[0:8]}-{text[8:12]}-{text[12:16]}-{text[16:20]}-{text[20:32]}"
+    return candidate
+
+
 def to_venue_client_order_id(exchange_id: str, client_order_id: str) -> str:
     """Return the client order ID shape the profile's venue accepts."""
     if exchange_id == "kraken":
@@ -307,6 +366,8 @@ def to_venue_client_order_id(exchange_id: str, client_order_id: str) -> str:
         return to_bitget_client_order_id(client_order_id)
     if exchange_id == "gate":
         return to_gate_client_order_id(client_order_id)
+    if exchange_id == "bingx":
+        return to_bingx_client_order_id(client_order_id)
     raise UnsupportedProfileError(
         f"CCXT client order ID mapping is not certified for {exchange_id!r}"
     )
@@ -367,6 +428,21 @@ def entry_client_order_id(
                 return from_gate_client_order_id(raw_text.strip())
         return None
 
+    if exchange_id == "bingx":
+        # BingX echoes the id as ``clientOrderID``/``clientOrderId``/``c``
+        # across REST rows, fill rows, and stream pushes; every shape carries
+        # the 32 hex venue form, normalized back to the dashed UUID.
+        candidate = entry.get("clientOrderId")
+        if isinstance(candidate, str) and candidate.strip():
+            return from_bingx_client_order_id(candidate.strip())
+        info = entry.get("info")
+        if isinstance(info, Mapping):
+            for key in ("clientOrderID", "clientOrderId", "origClientOrderId", "c"):
+                raw_id = info.get(key)
+                if isinstance(raw_id, str) and raw_id.strip():
+                    return from_bingx_client_order_id(raw_id.strip())
+        return None
+
     if isinstance(candidate, str) and candidate.strip():
         return candidate
     if isinstance(info, Mapping):
@@ -388,7 +464,7 @@ def is_same_client_order_id(
     """
     if not isinstance(candidate, str):
         return False
-    if exchange_id in ("okx", "bitget"):
+    if exchange_id in ("okx", "bitget", "bingx"):
         return _okx_id_key(candidate) == _okx_id_key(expected)
     if exchange_id == "gate":
         return _gate_id_key(candidate) == _gate_id_key(expected)
@@ -441,6 +517,14 @@ def build_order_request(
         )
     if exchange_id == "gate":
         return _build_gate_request(
+            order,
+            symbol=symbol,
+            amount=amount,
+            price=price,
+            stop_price=stop_price,
+        )
+    if exchange_id == "bingx":
+        return _build_bingx_request(
             order,
             symbol=symbol,
             amount=amount,
@@ -700,6 +784,68 @@ def _build_gate_request(
     )
 
 
+def _build_bingx_request(
+    order: UnifiedOrder,
+    *,
+    symbol: str,
+    amount: str,
+    price: str | None,
+    stop_price: str | None,
+) -> CcxtOrderRequest:
+    client_order_id = order.client_order_id
+    if client_order_id is None:
+        raise InvalidOrderError("Core must assign client_order_id before CCXT order placement")
+    if order.position_id is not None:
+        raise UnsupportedOrderTypeError(
+            "BingX linear swap order placement cannot target a position_id; "
+            "the profile is certified for net position mode"
+        )
+    if order.take_profit is not None or order.stop_loss is not None:
+        raise UnsupportedOrderTypeError(
+            "BingX order level take_profit/stop_loss attachments are not certified"
+        )
+
+    supported = _BINGX_TIME_IN_FORCE[order.order_type]
+    if order.time_in_force not in supported:
+        raise UnsupportedOrderTypeError(
+            f"BingX linear swap {order.order_type.value} orders do not support "
+            f"time_in_force={order.time_in_force.value}"
+        )
+
+    venue_id = to_bingx_client_order_id(client_order_id)
+    trigger = order.order_type in (OrderType.STOP, OrderType.STOP_LIMIT)
+    params: dict[str, object] = {"clientOrderId": venue_id}
+    if trigger:
+        if stop_price is None:
+            raise InvalidOrderError("stop_price is required for stop orders")
+        # CCXT forwards ``triggerPrice`` as the venue ``stopPrice`` and derives
+        # TRIGGER_MARKET or TRIGGER_LIMIT from the order type; the venue has a
+        # single order space, so no namespace flag is sent.
+        params["triggerPrice"] = stop_price
+    elif order.time_in_force is not TimeInForce.GTC:
+        params["timeInForce"] = order.time_in_force.value
+    if order.reduce_only:
+        params["reduceOnly"] = True
+
+    if order.order_type in (OrderType.MARKET, OrderType.STOP):
+        ccxt_type = "market"
+        ccxt_price = None
+    else:
+        if price is None:
+            raise InvalidOrderError("price is required for limit orders")
+        ccxt_type = "limit"
+        ccxt_price = price
+
+    return CcxtOrderRequest(
+        symbol=symbol,
+        order_type=ccxt_type,
+        side="buy" if order.side is OrderSide.BUY else "sell",
+        amount=amount,
+        price=ccxt_price,
+        params=params,
+    )
+
+
 def parse_order_result(
     entry: Mapping[str, object],
     *,
@@ -782,6 +928,10 @@ def map_order_status(
                 if status is not None:
                     return status
             return _gate_order_status(entry)
+        elif exchange_id == "bingx":
+            raw_status = info.get("X") or info.get("status") or info.get("orderStatus")
+            if isinstance(raw_status, str) and raw_status.strip():
+                return _map_status_text(raw_status, _BINGX_STATUS, source="BingX")
         else:
             raw_status = info.get("status")
             if raw_status is not None:
@@ -840,10 +990,12 @@ def _require_supported_profile(
         return
     if exchange_id == "gate" and market_type is CcxtMarketType.SWAP and subtype == "linear":
         return
+    if exchange_id == "bingx" and market_type is CcxtMarketType.SWAP and subtype == "linear":
+        return
     raise UnsupportedProfileError(
         "CCXT order mapping is certified only for Kraken spot, OKX linear swaps, "
-        f"Bitget linear swaps, and Gate linear swaps; refusing {exchange_id!r} "
-        f"{market_type.value} subtype {subtype!r}"
+        f"Bitget linear swaps, Gate linear swaps, and BingX linear swaps; refusing "
+        f"{exchange_id!r} {market_type.value} subtype {subtype!r}"
     )
 
 
