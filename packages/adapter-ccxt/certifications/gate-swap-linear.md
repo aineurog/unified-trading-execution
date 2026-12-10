@@ -11,7 +11,7 @@
 | `account_modes` | `{"net"}` |
 | Shipped status | `sandbox_validated` |
 
-Gate's only non-live endpoint set is the testnet, reached with
+Gate's only endpoint set that is not live is the testnet, reached with
 `set_sandbox_mode(True)` against `api-testnet.gateapi.io`; the private
 WebSocket is `wss://ws-testnet.gate.com`. The profile stays testnet only; a
 live profile needs its own review.
@@ -21,7 +21,7 @@ live profile needs its own review.
 Gate offers a real testnet at the pinned `ccxt==4.5.95` release, so linear
 swaps can be validated without live funds. The venue diverges enough from the
 unified default — `price_orders` trigger routing, `text` client order ids,
-`open_time` position identity, settle-scoped trade history — to warrant its
+`open_time` position identity, settle scoped trade history — to warrant its
 own behavior module, recorded here at `sandbox_validated`.
 
 ## Evidence
@@ -48,20 +48,21 @@ Certified at `sandbox_validated`:
 - `POSITION_IDENTITY`
 - `RECONCILIATION`
 - `MARKET_DATA`
+- `PROTECTION`
+- `TRAILING`
 - `STREAMS`
 
-`PROTECTION` and `TRAILING` are implemented in `venues/gate.py` — owned
-trigger orders on `price_orders` with derived `ute`-style client ids — and
-covered by unit and contract tests, but their `--protection` and `--trailing`
-conformance passes have not been recorded yet. They are deliberately absent
-from the shipped capability set until those runs exist.
+Position protection uses owned reduce only trigger orders on `price_orders`
+with derived client ids. Synthetic trailing runs in core over that protection.
+Both were exercised end to end by the recorded `--protection` and `--trailing`
+testnet runs below.
 
 ## Environment
 
 Gate provides only a testnet; there is no separate demo URL and no live
 profile. The adapter calls `set_sandbox_mode(True)` before loading markets
-and does not apply the generic URL check. `SANDBOX` is the only non-live
-environment the profile accepts; `LIVE` is not shipped.
+and does not apply the generic URL check. `SANDBOX` is the only environment
+below live that the profile accepts; `LIVE` is not shipped.
 
 ## Account mode
 
@@ -73,7 +74,7 @@ constraint.
 
 ## Instruments
 
-Gate linear contracts are USDT-settled (`DOGE_USDT`, `BTC_USDT`). Order
+Gate linear contracts are settled in USDT (`DOGE_USDT`, `BTC_USDT`). Order
 amounts are in contracts; CCXT surfaces `contractSize` and the adapter
 converts through the instrument multiplier like every other venue.
 
@@ -82,27 +83,30 @@ converts through the instrument multiplier like every other venue.
 | Unified order type | CCXT payload | Parameters | Allowed time in force |
 | --- | --- | --- | --- |
 | `MARKET` | `market` | `clientOrderId` | `GTC` |
-| `LIMIT` | `limit` with price | `clientOrderId` | `GTC` |
+| `LIMIT` | `limit` with price | `clientOrderId`, `timeInForce` for non `GTC` | `GTC`, `IOC` |
 | `STOP` | trigger order on `price_orders` | `clientOrderId`, `triggerPrice` | `GTC` |
 | `STOP_LIMIT` | trigger limit on `price_orders` | `clientOrderId`, `triggerPrice` | `GTC` |
 
-`reduce_only` is forwarded for closing legs. Trigger orders (`STOP`,
-`STOP_LIMIT`) route through Gate's `price_orders` endpoints with
-`params.trigger=True`; the finished order surfaces in the trigger listing
+Gate futures `tif` supports `gtc`, `ioc`, and `poc` only, so `FOK` is rejected
+before any venue call. `reduce_only` is forwarded for closing legs. Trigger
+orders (`STOP`, `STOP_LIMIT`) route through Gate's `price_orders` endpoints
+with `params.trigger=True`; the finished order surfaces in the trigger listing
 space, not the regular one. A fired trigger spawns a child order in the
-regular space; the child carries no client text, so fills join back to the
-parent through the finished-orders listing and the venue `trade_id` chain.
-Trigger orders are normalized to `GTC` on read-back because the spawned
-child executes IOC at market.
+regular space, and the child trade carries `text='ao-<parent order id>'`; the
+fill joins through the known order maps or a direct `fetch_order` read of the
+finished price order, with `info.trade_id` on a finished listing as the last
+fallback. Trigger orders are normalized to `GTC` on read back because the
+spawned child executes IOC at market.
 
 ## Client order IDs
 
 Core issues a dashed UUIDv7. Gate caps the order `text` field at 28
-characters and ccxt prepends `t-` itself, so the adapter sends `t-` plus the
-URL-safe base64 of the UUID's 16 raw bytes — 24 characters inside the venue
-charset. The encoding is reversible: a venue echo is rewritten back to the
-dashed UUID so it joins the stored record after a restart. Free text is
-rejected rather than truncated.
+characters and requires a `t-` prefix; ccxt adds the prefix only when the value
+does not already start with `t`. The adapter sends `t-` plus the URL-safe
+base64 of the UUID's 16 raw bytes — 24 characters inside the venue charset.
+The encoding is reversible: a venue echo is rewritten back to the dashed UUID
+so it joins the stored record after a restart. Free text is rejected rather
+than truncated.
 
 ## Reconciliation
 
@@ -116,17 +120,23 @@ rejected rather than truncated.
 - Position entries derive the leg id from the raw `open_time` field:
   `symbol:side:open_time_ms`. `open_time` is real venue data — `0` when flat,
   the position open timestamp while open — not a fabricated value. The REST
-  `id` field is a margin-tier constant shared across contracts and cannot
+  `id` field is a constant shared across contracts by margin tier and cannot
   identify a leg.
 - Fills come from `fetch_my_trades`. A trade's own client order id wins;
   otherwise the venue order id joins through the open and finished order
-  listings in both spaces. An unjoinable trade keeps a namespaced key and
+  listings in both spaces, and a spawned trigger child joins through its `ao-`
+  text or a direct parent read. An unjoinable trade keeps a namespaced key and
   still reconciles by `platform_fill_id`.
 - After a restart with no order hints, positions, or remembered symbols, the
-  fill backfill falls back to a settle-scoped unfiltered
+  fill backfill falls back to a settle scoped unfiltered
   `fetch_my_trades(None, since, …)` call, so fills are recovered from trade
   history alone. The history lookup scope derives its symbols from the
   returned trades rather than from session state.
+- Residual scope: the settle scoped fallback runs only when no symbol is
+  known. If another symbol still has a position or open order after a restart,
+  a fill for a symbol that closed while the adapter was down can be missed in
+  the fill record and trigger order status. Position and balance
+  reconciliation still heal the stored state.
 
 ## Recovery
 
@@ -146,8 +156,8 @@ cancel, and fill transitions plus `platform_fill_id` values on the testnet.
 Two channels are subscribed but intentionally publish nothing, verified
 against raw `futures.positions` and `futures.balances` payloads:
 
-- **Positions** — the channel pushes deltas only (no subscribe-time
-  snapshot) carrying `contract`, `size`, `entry_price`, `update_id`, `time`,
+- **Positions** — the channel pushes deltas only (no snapshot at subscribe
+  time) carrying `contract`, `size`, `entry_price`, `update_id`, `time`,
   and `user`, but no `open_time` and no position id. The WS `time` field is
   the update time, not the open time, so it cannot mint the REST leg id.
   Publishing would fabricate identity; every delta is dropped and REST
@@ -174,7 +184,7 @@ Run on 2026-12-08/09 by the operator against the Gate testnet, with the
 pinned `ccxt==4.5.95`, on account `gate-swap-linear-sandbox-5afdf3cb9fe0cc50`.
 Instrument `BTC/USDT:USDT` (quantity 1 contract).
 
-`--trigger-fire` — opened one market position, rested a reduce-only sell
+`--trigger-fire` — opened one market position, rested a reduce only sell
 stop below mid, and waited for the venue to fire it:
 
 | Check | Result |
@@ -198,13 +208,47 @@ venue resolve the trigger while down, and proved both fills backfill:
 | restart_backfill.reconnect | pass, fresh adapter connected |
 | restart_backfill.fired_flat | pass, trigger resolved while down |
 | restart_backfill.open_fill | pass, regular fill joined via `t-` text with zero session state |
-| restart_backfill.trigger_fill | pass, child fill joined via settle-scoped trades + finished listing, `platform_fill_id=1664597223` |
+| restart_backfill.trigger_fill | pass, child fill joined through the `ao-` child text and a direct parent read, `platform_fill_id=1664597223` |
+
+`--protection` — opened one market position at mid `49435.8`, then exercised
+the position protection contract end to end:
+
+| Check | Result |
+| --- | --- |
+| protection.capability | pass, supported |
+| protection.flat | pass, no open leg |
+| protection.open | pass, position id `BTC/USDT:USDT:long:1796820010000` |
+| protection.get_empty | pass, both sides `None` |
+| protection.stop_set | pass, stop `44492.2` |
+| protection.take_profit_set | pass, take profit `54379.4`, stop `44492.2` preserved |
+| protection.mirror_clean | pass, protective orders stay out of the open order mirror |
+| protection.clear_stop | pass, take profit `54379.4`, stop `None` |
+| protection.clear_take_profit | pass, both sides `None` |
+| protection.close | pass, `FILLED` |
+
+`--trailing` — opened one market position at mid `49248.05`, attached
+synthetic trailing over the owned protection, then ratcheted the stop:
+
+| Check | Result |
+| --- | --- |
+| trailing.protection_capability | pass, supported |
+| trailing.flat | pass, no open leg |
+| trailing.open | pass, position id `BTC/USDT:USDT:long:1796820049000` |
+| trailing.attach | pass, `SYNTHETIC` `ARMED`, stop `48262.2`, take profit `51710.6` |
+| trailing.attach_protection | pass, both sides read back |
+| trailing.ratchet | pass, stop `48759.3` from `48262.2`, `reprices=1` |
+| trailing.ratchet_protection | pass, take profit `51710.6`, stop `48759.3` |
+| trailing.mirror_clean | pass, protective orders stay out of the open order mirror |
+| trailing.cancel | pass, phase `cancelled` |
+| trailing.cancel_clear | pass, both sides `None` |
+| trailing.close | pass, `FILLED` |
 
 Earlier passes on the same account covered connect, instrument/ticker/candle
-probes, balance/position/order/fill probes, regular limit place-lookup-cancel,
-market order fill join, reduce-only close, and the `--streams` supervisor pass
-(order open/cancel/fill transitions and fill ids observed live). The operator
-confirmed no resting orders or positions remained after each run.
+probes, balance/position/order/fill probes, regular limit place, lookup, and
+cancel, market order fill join, reduce only close, and the `--streams`
+supervisor pass (order open/cancel/fill transitions and fill ids observed
+live). The operator confirmed no resting orders or positions remained after
+each run.
 
 Raw WebSocket probes (`not_push/ccxt/probe_gate_position_rest_vs_ws.py`,
 `probe_gate_balance_rest_vs_ws.py`) captured the verbatim `futures.positions`
@@ -213,7 +257,7 @@ and `futures.balances` payloads quoted in the Private streams section.
 ## Promotion record
 
 Promoted into the shipped allowlist at `sandbox_validated` on 2026-12-09,
-after the recorded testnet runs above and sign-off on the documented stream
-limitations. `PROTECTION` and `TRAILING` stay uncertified until their
-conformance passes are recorded; a live profile needs its own review and a
-test with real funds.
+after the recorded testnet runs above and operator sign off on the documented
+stream limitations. The recorded `--protection` and `--trailing` runs certify
+`PROTECTION` and `TRAILING`; a live profile needs its own review and a test
+with real funds.

@@ -4,8 +4,8 @@ Gate splits orders into two namespaces: regular orders and ``price_orders``
 trigger orders, which CCXT selects through ``params={"trigger": True}`` on
 every read, cancel, and list call. Trigger creation goes through the
 ``triggerPrice`` alias — the ``trigger=True`` flag is a boolean the venue
-rejects. Position protection is two owned reduce-only price orders per
-position (a stop leg and a take-profit leg) carrying deterministic
+rejects. Position protection is two owned reduce only price orders per
+position (a stop leg and a take profit leg) carrying deterministic
 ``t-ute<hash>`` client ids. Positions report no unified id, so the leg
 identity is derived from contract, side, and the venue open time; stream
 payloads carry no open time, so streamed legs resolve to no id and are
@@ -107,9 +107,9 @@ class GateLinearSwapBehavior(VenueBehavior):
     # ------------------------------------------------------------------
 
     def apply_environment(self, client: Any) -> None:
-        """Select Gate testnet through sandbox mode for non-live profiles.
+        """Select Gate testnet through sandbox mode for non live profiles.
 
-        Gate's only non-live endpoint set is the testnet, reached with
+        Gate's only non live endpoint set is the testnet, reached with
         ``set_sandbox_mode``; there is no separate demo-trading flag.
         """
         environment = self._adapter._config.environment
@@ -242,7 +242,7 @@ class GateLinearSwapBehavior(VenueBehavior):
     ) -> Position:
         """Translate one streamed position leg.
 
-        The channel pushes deltas only — no subscribe-time snapshot — and no
+        The channel pushes deltas only — no snapshot at subscribe time — and no
         row carries ``open_time`` or a position id, so the derived leg id
         ``symbol:side:open_time_ms`` cannot be built. Rows resolve to
         ``position_id=None`` and the deduplicator drops them rather than
@@ -290,8 +290,8 @@ class GateLinearSwapBehavior(VenueBehavior):
         if self.entry_is_trigger(entry):
             params["trigger"] = True
         await adapter._call("cancel_order", lambda: client.cancel_order(order_id, symbol, params))
-        # Gate's finished-orders listing never surfaces cancelled orders, so
-        # the read-back goes through the single-order endpoint, which serves
+        # Gate's finished orders listing never surfaces cancelled orders, so
+        # the read back goes through the single order endpoint, which serves
         # finished orders directly. The client id refs are kept (not popped)
         # so get_order_by_client_id and fill joins still resolve afterwards.
         result = await self._fetch_order_direct(
@@ -320,8 +320,8 @@ class GateLinearSwapBehavior(VenueBehavior):
     ) -> OrderResult | None:
         """Read one order through ``fetch_order``, verifying the echoed client id.
 
-        Unlike the finished-orders listings, the single-order endpoint serves
-        cancelled orders, which makes it the only reliable read-back after a
+        Unlike the finished orders listings, the single order endpoint serves
+        cancelled orders, which makes it the only reliable read back after a
         cancel. ``params={"trigger": True}`` selects the ``price_orders``
         namespace for trigger orders.
         """
@@ -351,8 +351,8 @@ class GateLinearSwapBehavior(VenueBehavior):
         hint = adapter._order_hints.get(client_order_id)
         platform_id = adapter._order_refs.get(client_order_id)
         if hint is not None and platform_id:
-            # The single-order endpoint also serves cancelled orders, which
-            # the finished-orders listings never return; prefer it whenever
+            # The single order endpoint also serves cancelled orders, which
+            # the finished orders listings never return; prefer it whenever
             # the session still knows the venue id and symbol.
             direct = await self._fetch_order_direct(
                 client,
@@ -450,11 +450,14 @@ class GateLinearSwapBehavior(VenueBehavior):
         """Fetch trades per symbol and join them, including fired triggers.
 
         Gate fills are contract scoped, so the candidate symbols come from
-        submission hints, open orders, and open positions — with one
-        settle-scoped fallback for the flat-book restart case. A fired price
-        order fills through a spawned child order whose id is unrelated to
-        the parent client id; the parent's ``info.trade_id`` joins the child
-        back.
+        submission hints, open orders, and open positions, with one settle
+        scoped fallback for the flat book restart case. A fired price order
+        fills through a spawned child order whose id is unrelated to the
+        parent client id. The child trade carries ``text='ao-<parent id>'``,
+        which resolves through the known order maps; when the parent is not
+        known the finished price order is read directly with ``fetch_order``,
+        and a finished listing that already exposes ``info.trade_id`` serves
+        as the last fallback.
         """
         adapter = self._adapter
         client = adapter._require_client()
@@ -471,7 +474,7 @@ class GateLinearSwapBehavior(VenueBehavior):
             trades = await self._fetch_symbol_trades(client, symbols, since_ms)
         else:
             # No hints, positions, or open orders: a trigger that fired while
-            # the engine was down still leaves trades on the settle-scoped
+            # the engine was down still leaves trades on the settle scoped
             # listing, which needs no contract filter.
             trades = await self._fetch_settle_trades(client, since_ms)
         if not trades:
@@ -719,7 +722,7 @@ class GateLinearSwapBehavior(VenueBehavior):
         symbols: list[str],
         since_ms: int | None,
     ) -> list[Mapping[str, object]]:
-        """Page the contract-scoped trades listing for each candidate symbol."""
+        """Page the contract scoped trades listing for each candidate symbol."""
         adapter = self._adapter
         trades: list[Mapping[str, object]] = []
         for symbol in symbols:
@@ -745,7 +748,7 @@ class GateLinearSwapBehavior(VenueBehavior):
         client: Any,
         since_ms: int | None,
     ) -> list[Mapping[str, object]]:
-        """Page the settle-scoped trades listing without a contract filter.
+        """Page the settle scoped trades listing without a contract filter.
 
         ``my_trades/timerange`` treats ``contract`` as optional, so this
         covers every USDT swap on the account — the only way to see fills
@@ -891,7 +894,7 @@ class GateLinearSwapBehavior(VenueBehavior):
         *id_map* when the trigger was submitted by this adapter; on a fresh
         adapter the finished ``price_orders`` listing can lag the fill by
         minutes, so the parent is read directly through ``fetch_order`` —
-        the single-order endpoint serves finished orders immediately. A
+        the single order endpoint serves finished orders immediately. A
         ``ccxt-`` key is the orphan placeholder, not a client id, so the
         join overrides it — stream order payloads otherwise pin the spawned
         child to its own synthesized id before this join can run.
@@ -1151,7 +1154,7 @@ class GateLinearSwapBehavior(VenueBehavior):
     ) -> None:
         """Place the owned protective price orders for one position.
 
-        Each leg is a reduce-only market-on-trigger order on the side opposite
+        Each leg is a reduce only market on trigger order on the side opposite
         the position, sized to the full position quantity.
         """
         if take_profit_price is None and stop_loss_price is None:

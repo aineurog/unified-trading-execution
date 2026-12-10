@@ -73,11 +73,12 @@ _BITGET_TIME_IN_FORCE: dict[OrderType, frozenset[TimeInForce]] = {
 
 # Gate trigger orders live in the ``price_orders`` space and carry no time in
 # force of their own; the spawned child executes IOC at market, so only GTC is
-# honest for stops. Regular orders map time in force to the venue ``tif``.
+# honest for stops. Regular orders map time in force to the venue ``tif``,
+# which supports gtc, ioc, and poc for futures — never FOK.
 _GATE_TIME_IN_FORCE: dict[OrderType, frozenset[TimeInForce]] = {
     OrderType.MARKET: frozenset({TimeInForce.GTC}),
     OrderType.STOP: frozenset({TimeInForce.GTC}),
-    OrderType.LIMIT: frozenset({TimeInForce.GTC, TimeInForce.IOC, TimeInForce.FOK}),
+    OrderType.LIMIT: frozenset({TimeInForce.GTC, TimeInForce.IOC}),
     OrderType.STOP_LIMIT: frozenset({TimeInForce.GTC}),
 }
 
@@ -240,10 +241,11 @@ def from_bitget_client_order_id(candidate: str) -> str:
 def to_gate_client_order_id(client_order_id: str) -> str:
     """Return a Gate accepted ``text`` client order id for a unified client order ID.
 
-    Gate caps ``text`` at 28 characters and ccxt prepends ``t-`` itself, so a
-    dashed UUID is sent as ``t-`` plus the URL-safe base64 of its 16 raw bytes:
-    24 characters inside the venue charset, and reversible so a venue echo
-    joins back to the stored record after a restart.
+    Gate caps ``text`` at 28 characters and requires the ``t-`` prefix. ccxt
+    only adds the prefix when the value does not already start with ``t``, so
+    a dashed UUID is sent as ``t-`` plus the URL-safe base64 of its 16 raw
+    bytes: 24 characters inside the venue charset, and reversible so a venue
+    echo joins back to the stored record after a restart.
     """
     if _UUID_DASHED.fullmatch(client_order_id) or _UUID_PLAIN.fullmatch(client_order_id):
         raw = client_order_id.replace("-", "")

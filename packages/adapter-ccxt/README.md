@@ -21,19 +21,19 @@ to construct a client for it by default. Kraken advertises no sandbox or demo
 environment at the pinned release, so validation needs a documented live test
 with minimal funds or a substitute venue.
 
-The second reviewed profile is OKX linear swaps in the demo environment, in net
-account mode, recorded as `certified`. It replaces Kraken spot as the venue
-validation substitute because Kraken offers no test environment. Demo
-conformance runs passed every check, and the runs are recorded with their
-evidence at `certifications/okx-swap-linear.md`.
+The second entry in the shipped allowlist is OKX linear swaps in the demo
+environment, in net account mode, recorded as `certified`. It replaces Kraken
+spot as the venue validation substitute because Kraken offers no test
+environment. Demo conformance runs passed every check, and the runs are recorded
+with their evidence at `certifications/okx-swap-linear.md`.
 
 OKX linear swaps in a net account implement position protection as owned
 `conditional` and `oco` algo orders sized with `closeFraction="1"`, so a trigger
 closes the whole net position. Set, get, and clear are available, an unmentioned
 side keeps its price and trigger type, and only market execution on trigger with
 a `last` or `mark` basis is accepted. The recorded `--protection` demo run
-certifies `PROTECTION` for the shipped profile; every other reviewed profile
-raises `NotImplementedError` instead of reporting a false absence. Before
+certifies `PROTECTION` for the OKX profile. Kraken spot and Bitget linear swaps
+raise `NotImplementedError` instead of reporting a false absence. Before
 cancelling, set and partial clear check every remaining trigger against a fresh
 quote, so a trigger on the wrong side of the market is refused while the
 position keeps its protection.
@@ -46,18 +46,18 @@ stop and re-places the pair as an `oco`. Native `move_order_stop` is explicitly
 unsupported. The recorded `--trailing` demo run certifies `TRAILING`, and the
 matrix reports it because the profile certifies both protection and trailing.
 
-The third reviewed profile is Gate linear swaps on the venue testnet, in net
-account mode, recorded as `sandbox_validated`. Trigger orders route through
-Gate's `price_orders` endpoints, client order ids round trip through the
-reversible `t-` plus base64url `text` encoding, position legs derive their
-identity from the venue `open_time`, and fills backfill through the
-settle-scoped trades listing after a restart. Private streams certify order
-and fill channels; the position and balance channels are subscribed but
+The third entry in the shipped allowlist is Gate linear swaps on the venue
+testnet, in net account mode, recorded as `sandbox_validated`. Trigger orders
+route through Gate's `price_orders` endpoints, client order ids round trip
+through the reversible `t-` plus base64url `text` encoding, position legs
+derive their identity from the venue `open_time`, and fills backfill through
+the settle scoped trades listing after a restart. Private streams certify
+order and fill channels; the position and balance channels are subscribed but
 publish nothing by design (position deltas carry no `open_time`, balance rows
 never carry `free`/`available`), and trigger orders are covered by REST
 reconcile only. The recorded testnet runs are at
-`certifications/gate-swap-linear.md`. Position protection and trailing are
-implemented but not yet certified for this profile.
+`certifications/gate-swap-linear.md`. Position protection and synthetic
+trailing are certified from the recorded `--protection` and `--trailing` runs.
 
 Private streams are implemented behind `STREAMS` evidence: a profile that
 certifies them builds the client from `ccxt.pro` and supervises order, fill,
@@ -189,7 +189,7 @@ python packages/adapter-ccxt/conformance/gate_swap_linear_demo.py --trigger-fire
 python packages/adapter-ccxt/conformance/gate_swap_linear_demo.py --restart-backfill
 ```
 
-`--restart-backfill` opens a position, rests a reduce-only trigger, disconnects
+`--restart-backfill` opens a position, rests a reduce only trigger, disconnects
 the adapter, reconnects a fresh one, lets the venue resolve the trigger while
 down, and polls `fetch_fills` until both the regular fill and the spawned
 child's fill join to their client ids. `--trigger-fire-timeout` and

@@ -23,11 +23,13 @@ from unified_trading_execution.ccxt.adapter import CcxtAdapter
 from unified_trading_execution.ccxt.config import CcxtConfig
 from unified_trading_execution.ccxt.orders import to_gate_client_order_id
 from unified_trading_execution.ccxt.profiles import (
+    DEFAULT_PROFILE_REGISTRY,
     CcxtEnvironment,
     CcxtMarketType,
     CcxtProfileRegistry,
     CertificationStatus,
     ExchangeProfileKey,
+    ProfileCapability,
     ProfileCertification,
 )
 from unified_trading_execution.ccxt.protection import (
@@ -35,7 +37,7 @@ from unified_trading_execution.ccxt.protection import (
     gate_protection_prefix,
 )
 from unified_trading_execution.ccxt.reconciliation import PAGE_SIZE
-from unified_trading_execution.errors import OrderNotFoundError
+from unified_trading_execution.errors import OrderNotFoundError, UnsupportedOrderTypeError
 from unified_trading_execution.types.enums import (
     AssetClass,
     OrderSide,
@@ -256,7 +258,7 @@ class FakeGateExchange:
         entry = self._by_id(order_id, trigger=trigger)
         if entry is None:
             # Finished orders the listings have not caught up to yet are
-            # still served by the single-order endpoint.
+            # still served by the single order endpoint.
             entry = next(
                 (
                     candidate
@@ -349,7 +351,7 @@ class FakeGateExchange:
         return {"id": order_id}
 
     def _by_id(self, order_id: Any, *, trigger: bool) -> dict[str, Any] | None:
-        # Gate's single-order endpoint serves finished orders too, so the fake
+        # Gate's single order endpoint serves finished orders too, so the fake
         # searches done orders as well as live ones.
         for entry in (*self.live.values(), *self.done):
             if entry.get("id") == order_id and is_trigger(entry) == trigger:
@@ -523,6 +525,40 @@ async def test_prepare_streams_keeps_a_resolved_uid(factory: RecordingFactory) -
     assert not any(name == "privateFuturesGetSettleAccounts" for name, _ in exchange.calls)
 
 
+async def test_shipped_profile_enables_protection_and_trailing(
+    factory: RecordingFactory,
+) -> None:
+    shipped = DEFAULT_PROFILE_REGISTRY.resolve(GATE_KEY, account_mode="net")
+    # Streams would build the ccxt.pro client, which the async fake cannot
+    # subclass; the stream evidence is pinned in the profile tests instead.
+    registry = CcxtProfileRegistry(
+        (
+            ProfileCertification(
+                key=GATE_KEY,
+                status=CertificationStatus.SANDBOX_VALIDATED,
+                capabilities=shipped.capabilities - {ProfileCapability.STREAMS},
+                account_modes=frozenset({"net"}),
+            ),
+        )
+    )
+    adapter = CcxtAdapter(
+        CcxtConfig(
+            "gate",
+            market_type=CcxtMarketType.SWAP,
+            subtype="linear",
+            environment=CcxtEnvironment.SANDBOX,
+            account_mode="net",
+        ),
+        profile_registry=registry,
+    )
+    await adapter.connect()
+
+    matrix = adapter.capability_matrix(BTC_USDT_SWAP)
+
+    assert matrix.supports(ProfileCapability.PROTECTION) is True
+    assert matrix.supports(ProfileCapability.TRAILING) is True
+
+
 # ---------------------------------------------------------------------------
 # Placement
 # ---------------------------------------------------------------------------
@@ -597,6 +633,15 @@ async def test_ioc_limit_forwards_time_in_force(factory: RecordingFactory) -> No
 
     _, arguments = exchange.calls[-1]
     assert arguments[-1]["timeInForce"] == "IOC"
+
+
+async def test_limit_rejects_fok_before_any_call(factory: RecordingFactory) -> None:
+    adapter, exchange = await connected(factory)
+
+    with pytest.raises(UnsupportedOrderTypeError, match="time_in_force=FOK"):
+        await adapter.place_order(make_order(OrderType.LIMIT, time_in_force=TimeInForce.FOK))
+
+    assert not any(name == "create_order" for name, _ in exchange.calls)
 
 
 # ---------------------------------------------------------------------------
@@ -887,7 +932,7 @@ async def test_fills_backfill_settle_trades_on_a_flat_book(
     """No hints, positions, or open orders: fills still come back.
 
     After a restart the candidate symbol set is empty, so the venue falls
-    back to the settle-scoped trades listing — the only way a trigger that
+    back to the settle scoped trades listing — the only way a trigger that
     fired while the engine was down can backfill its fill.
     """
     adapter, exchange = await connected(factory)
@@ -956,7 +1001,7 @@ async def test_spawned_child_join_reads_the_parent_order_directly(
 
     The finished ``price_orders`` listing trails the fill by minutes, but the
     ``ao-<parent id>`` trade text names the parent directly and the
-    single-order endpoint serves finished orders immediately.
+    single order endpoint serves finished orders immediately.
     """
     adapter, exchange = await connected(factory)
     venue_cid = to_gate_client_order_id(CLIENT_ORDER_ID)
@@ -1034,7 +1079,7 @@ async def test_stream_position_delta_without_open_time_has_no_leg_id(
     adapter, _ = await connected(factory)
     behavior = adapter._behavior
 
-    # The subscribe-time snapshot row carries open_time via timestamp.
+    # The subscribe time snapshot row carries open_time via timestamp.
     full = behavior.translate_stream_position(
         stream_position_entry(), instrument=BTC_USDT_SWAP, fallback_time=NOW
     )

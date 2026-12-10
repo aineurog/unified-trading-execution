@@ -74,6 +74,8 @@ class TestShippedEnablement:
                 ProfileCapability.POSITION_IDENTITY,
                 ProfileCapability.RECONCILIATION,
                 ProfileCapability.MARKET_DATA,
+                ProfileCapability.PROTECTION,
+                ProfileCapability.TRAILING,
                 ProfileCapability.STREAMS,
             }
         )

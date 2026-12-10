@@ -275,6 +275,8 @@ DEFAULT_PROFILE_REGISTRY = CcxtProfileRegistry(
                     ProfileCapability.POSITION_IDENTITY,
                     ProfileCapability.RECONCILIATION,
                     ProfileCapability.MARKET_DATA,
+                    ProfileCapability.PROTECTION,
+                    ProfileCapability.TRAILING,
                     ProfileCapability.STREAMS,
                 }
             ),
@@ -282,11 +284,13 @@ DEFAULT_PROFILE_REGISTRY = CcxtProfileRegistry(
             notes=(
                 "Gate linear swaps on the venue testnet, net account mode. "
                 "Trigger orders route through price_orders and fills backfill "
-                "through the settle-scoped trades listing after a restart. "
-                "Streams certify order and fill channels; position and balance "
-                "channels are subscribed but publish nothing by design, and "
-                "trigger orders are covered by REST reconcile only. Validated "
-                "by the recorded testnet conformance runs."
+                "through the settle scoped trades listing after a restart. "
+                "Position protection uses owned reduce only trigger orders, and "
+                "synthetic trailing ratchets the stop while preserving the take "
+                "profit. Streams certify order and fill channels; position and "
+                "balance channels are subscribed but publish nothing by design, "
+                "and trigger orders are covered by REST reconcile only. "
+                "Validated by the recorded testnet conformance runs."
             ),
         ),
     )

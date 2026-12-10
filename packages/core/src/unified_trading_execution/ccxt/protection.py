@@ -572,7 +572,7 @@ def _bitget_uta_attachment(
 #
 # Gate has no position TP/SL endpoint on the unified path. Protection is two
 # ordinary ``price_orders`` trigger orders per position — a stop leg and a
-# take-profit leg — each reduce-only at market on trigger, owned through a
+# take profit leg — each reduce only at market on trigger, owned through a
 # deterministic ``t-ute<hash>`` client id so reads and clears survive a
 # restart without local state.
 

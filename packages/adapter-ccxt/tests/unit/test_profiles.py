@@ -81,9 +81,9 @@ class TestShippedAllowlist:
         assert gate.certifies(ProfileCapability.POSITION_IDENTITY)
         assert gate.certifies(ProfileCapability.RECONCILIATION)
         assert gate.certifies(ProfileCapability.MARKET_DATA)
+        assert gate.certifies(ProfileCapability.PROTECTION)
+        assert gate.certifies(ProfileCapability.TRAILING)
         assert gate.certifies(ProfileCapability.STREAMS)
-        assert not gate.certifies(ProfileCapability.PROTECTION)
-        assert not gate.certifies(ProfileCapability.TRAILING)
         assert gate.account_modes == frozenset({"net"})
 
     def test_bitget_demo_linear_is_held_until_its_record_exists(self) -> None:

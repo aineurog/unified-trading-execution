@@ -19,12 +19,13 @@ Gate specifics this pass is shaped around:
 * orders live in two namespaces — regular orders and ``price_orders``
   trigger orders — and the adapter threads ``params={"trigger": True}``
   through every trigger read, cancel, and listing;
-* position protection is two owned reduce-only trigger orders per position
+* position protection is two owned reduce only trigger orders per position
   carrying deterministic ``t-ute<hash>`` client ids, so the protection pass
-  exercises set, read-back, side preservation, and clear;
+  exercises set, read back, side preservation, and clear;
 * a fired trigger reports ``finish_as=succeeded`` and spawns a child order
   in the regular space; ``--trigger-fire`` places a stop close just below
-  the market and proves the fill joins back through ``info.trade_id``;
+  the market and proves the fill joins back through the child's ``ao-``
+  text;
 * private watch calls need the account ``uid``, which the adapter resolves
   once over REST before channels subscribe;
 * the futures balance channel pushes ledger deltas (``fee``/``pnl``), not
@@ -35,7 +36,7 @@ Read only by default. Pass ``--execute`` to place and cancel orders; add
 Pass ``--streams`` to validate private stream delivery, ``--protection``
 to open one position and exercise the position TP/SL contract, ``--trailing``
 for core synthetic trailing over the owned protection, ``--trigger-fire``
-to prove the fired-trigger fill join, and ``--restart-backfill`` to prove a
+to prove the fired trigger fill join, and ``--restart-backfill`` to prove a
 fresh adapter backfills fills after a restart on a flat book. ``--streams``
 runs standalone and must not be combined with ``--execute`` or
 ``--market-order``.
@@ -713,7 +714,7 @@ async def _stream_pass(
     )
 
     # Gate position deltas carry no open_time/position id, so they cannot
-    # derive the leg id and are dropped; only subscribe-time snapshot rows
+    # derive the leg id and are dropped; only snapshot rows at subscribe time
     # (which predate this order flow) can publish. REST fetch_positions stays
     # authoritative, so no PositionUpdateEvent is expected here.
     report.skip(
@@ -1282,9 +1283,9 @@ async def _trigger_fire_pass(
 ) -> None:
     """Prove a fired Gate trigger joins its fill through the spawned child.
 
-    Gate price orders end at ``finish_as=succeeded`` with ``info.trade_id``
-    naming the child order that owns the fill, so this pass opens a long,
-    rests a reduce-only sell stop just below the market, waits for the venue
+    Gate price orders end at ``finish_as=succeeded`` and spawn a child order
+    whose trade carries ``text='ao-<parent id>'``, so this pass opens a long,
+    rests a reduce only sell stop just below the market, waits for the venue
     to fire it, and confirms ``fetch_fills`` joins the execution back to the
     submitted client order id.
     """
@@ -1411,8 +1412,9 @@ async def _trigger_fire_pass(
         if not fired:
             return
 
-        # The fill lives on the spawned child order; fetch_fills must hop
-        # through the parent's info.trade_id to file it under our client id.
+        # The fill lives on the spawned child order; fetch_fills resolves the
+        # parent through the child's ``ao-`` text (direct read fallback) to
+        # file it under our client id.
         # The child is a market order but Gate testnet fill latency is highly
         # variable — observed ~3s, ~92s and >240s between trigger fire and
         # child fill — so fills and flatness are polled together. Flat is the
@@ -1520,13 +1522,14 @@ async def _restart_backfill_pass(
 ) -> None:
     """Prove fills backfill on a fresh adapter with an empty book.
 
-    Phase one opens a long and rests a reduce-only sell stop just below the
+    Phase one opens a long and rests a reduce only sell stop just below the
     market — the same shape as ``--trigger-fire`` — then disconnects before
-    the venue is expected to resolve it. Phase two connects a brand-new
+    the venue is expected to resolve it. Phase two connects a brand new
     adapter with no order refs, hints, or open orders and polls
     ``fetch_fills`` until the fired child's execution joins back to the
-    trigger's client id through the settle-scoped trades listing plus the
-    finished ``price_orders`` history.
+    trigger's client id through the child's ``ao-`` text and a direct read of
+    the finished ``price_orders`` entry, with the settle scoped trades listing
+    supplying the trade itself.
     """
     if OrderType.STOP not in adapter.supported_order_types():
         report.skip("restart_backfill.supported", "STOP orders are not advertised")
@@ -1919,7 +1922,7 @@ async def _run(args: argparse.Namespace) -> int:
             report.skip("fill_pass", "pass --market-order to place a market order and join a fill")
             report.skip(
                 "trigger_fill_join",
-                "pass --trigger-fire to prove the fired-trigger fill join through trade_id",
+                "pass --trigger-fire to prove the fired trigger fill join through the ao- text",
             )
 
         await _read_account(adapter, report)
@@ -1968,14 +1971,14 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument(
         "--trigger-fire",
         action="store_true",
-        help="open a position and prove a fired trigger's fill joins via trade_id",
+        help="open a position and prove a fired trigger's fill joins via the ao- text",
     )
     mode.add_argument(
         "--restart-backfill",
         action="store_true",
         help=(
             "open a position, rest a trigger, disconnect, and prove a fresh "
-            "adapter backfills the fills through the settle-scoped trades listing"
+            "adapter backfills the fills through the settle scoped trades listing"
         ),
     )
     parser.add_argument(
