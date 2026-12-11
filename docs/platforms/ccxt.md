@@ -37,6 +37,13 @@ an exact reviewed profile, and the profile must be usable.
     no position identity and stay REST authoritative; see the certification
     record for the full evidence.
 
+    The fifth entry in the shipped allowlist is Derive linear swaps on the
+    venue testnet, recorded as `certified` after the recorded testnet
+    conformance runs. It is usable only against the Derive testnet and only
+    in net account mode. Margin is held in per risk universe subaccounts,
+    and position and balance streams stay REST authoritative; see the
+    certification record for the full evidence.
+
 ## Installation
 
 The adapter ships inside the core distribution. Install the `ccxt` extra to get
@@ -89,7 +96,7 @@ The features are `order_types`, `client_order_id`, `position_identity`,
 Certification is per feature: a profile can certify orders and market data while
 leaving protection or streams unsupported.
 
-The shipped allowlist contains four entries:
+The shipped allowlist contains five entries:
 
 | Profile | Status | Usable |
 | --- | --- | --- |
@@ -97,6 +104,7 @@ The shipped allowlist contains four entries:
 | OKX linear swaps, demo, net account mode | `certified` | Yes |
 | Gate linear swaps, sandbox (testnet), net account mode | `sandbox_validated` | Yes |
 | BingX linear swaps, demo, net account mode | `certified` | Yes |
+| Derive linear swaps, sandbox (testnet), net account mode | `certified` | Yes |
 
 Because a `candidate` profile is denied, this raises:
 
@@ -196,8 +204,9 @@ Bindings live in one static map in
 `unified_trading_execution/ccxt/venues/__init__.py`. The reviewed profiles
 bind Kraken spot to `KrakenSpotBehavior`, OKX linear swap to
 `OkxLinearSwapBehavior`, Bitget linear swap to `BitgetLinearSwapBehavior`,
-Gate linear swap to `GateLinearSwapBehavior`, and BingX linear swap to
-`BingXLinearSwapBehavior`.
+Gate linear swap to `GateLinearSwapBehavior`, BingX linear swap to
+`BingXLinearSwapBehavior`, and Derive linear swap to
+`DeriveLinearSwapBehavior`.
 A profile with no entry keeps the unified default in `venues/base.py`, which is
 the generic path every venue starts from.
 
@@ -331,6 +340,15 @@ against `open-api-vst.bingx.com` with private streams on the demo WebSocket
 host. The demo account margin currency is VST rather than USDT. A `demo`
 profile is the only BingX profile that is not live; `live` is not shipped and
 would need its own review.
+
+Derive provides only a testnet, reached through `set_sandbox_mode` against
+`testnet.api.derive.xyz/v3` with private streams on the testnet WebSocket
+host. There is no separate demo trading flag, so a `sandbox` profile is the
+only Derive profile that is not live; `live` is not shipped and would need
+its own review. Margin is held in per risk universe subaccounts: every
+private call is scoped to a `subaccount_id`, order placement resolves the
+subaccount covering the instrument's risk universe, and account wide reads
+fan out over every discovered subaccount.
 
 ## Capability matrix
 
@@ -467,6 +485,32 @@ through the raw `trade/fillHistory` endpoint, which carries `tradeId`,
 client id and the trade id. The demo margin currency is VST, and the venue
 balance normalization strips the `USDT` alias the stream rows carry.
 
+### Derive linear swap testnet capability answer
+
+| Capability | Derive linear swaps today |
+| --- | --- |
+| Order types | `MARKET`, `LIMIT`, `STOP_LIMIT` — no market on trigger type, so `STOP` is undeclared |
+| Client order ID | Round trips through the order `label` as a reversible 32-hex encoding |
+| Position identity | Derived `subaccount_id:symbol` leg id, net mode only |
+| Reconciliation | Balances, open orders across regular and trigger listings, order history, fills, trigger joins, restart backfill |
+| Market data | Ticker and candles |
+| Position protection | Certified: two owned reduce only trigger legs per position at mark basis |
+| Native trailing | Explicitly unsupported |
+| Synthetic trailing | Certified through the owned protection |
+| Private streams | Certified for orders and fills on the pinned subaccount; positions and balances stay REST authoritative |
+
+Derive holds margin in per risk universe subaccounts: every private call is
+scoped to a `subaccount_id`, order placement resolves the subaccount
+covering the instrument's risk universe, and account wide reads fan out over
+every discovered subaccount. Position rows carry no venue identity, so the
+leg id derives from `subaccount_id:symbol` — sound because one way mode
+allows one signed position per instrument per subaccount. A trigger settles
+in place: the fill's `order_id` is the trigger's own id, there is no parent
+child pair, and lookups scan the open regular, resting trigger, and order
+history listings because `get_order` answers only for open regular orders.
+Every create is signed with a required `max_fee` ceiling and a pinned
+`signature_expiry_sec`.
+
 Profiles without a proven set, get, and clear behavior — Kraken spot and Bitget
 linear swaps — raise `NotImplementedError` instead of reporting a false
 absence. Gate linear swaps implement the protection lifecycle as owned trigger
@@ -474,10 +518,11 @@ orders and certify `PROTECTION` and `TRAILING` from the recorded testnet runs:
 set, read back, side preservation, clear, and a trailing ratchet that preserves
 the take profit. BingX linear swaps certify the same contract from the
 recorded demo runs with owned reduce only market on trigger legs bound at the
-position level. Native position scoped trailing is unsupported for every
-reviewed profile; synthetic trailing is reported when the profile certifies
-protection and trailing and the protection can set a stop while preserving the
-unmentioned side.
+position level. Derive linear swaps certify it from the recorded testnet runs
+with two owned reduce only trigger legs per position at mark basis. Native
+position scoped trailing is unsupported for every reviewed profile; synthetic
+trailing is reported when the profile certifies protection and trailing and
+the protection can set a stop while preserving the unmentioned side.
 On spot, `fetch_positions()` returns an empty list without a venue call, because
 spot holdings carry no entry price or position lifetime and reconcile as
 balances.
@@ -566,6 +611,27 @@ order in the regular space whose fill joins through the `ao-` child text and a
 direct `fetch_order` parent read. Trigger orders report `GTC` on read back
 because the spawned child executes IOC at market.
 
+### Derive linear swap order types and time in force
+
+| Unified order type | CCXT payload | Parameters | Allowed time in force |
+| --- | --- | --- | --- |
+| `MARKET` | `market` | `subaccount_id`, `max_fee`, `signature_expiry_sec`, signed `limit_price` worst bound | `GTC` |
+| `LIMIT` | `limit` with `price` | `subaccount_id`, `max_fee`, `signature_expiry_sec` | `GTC` |
+| `STOP_LIMIT` | `limit` with `price` and `triggerPrice` | `subaccount_id`, `max_fee`, `signature_expiry_sec`, `trigger_price_type=mark` | `GTC` |
+
+Every create is a signed request: `max_fee` is a required USDC ceiling the
+venue checks against its computed fee floor, `signature_expiry_sec` is pinned
+roughly 46 days out because ccxt's default sits exactly on the venue's upper
+bound, and market orders sign `limit_price` as a worst price bound derived
+from the mark widened by a fixed margin. Unified `STOP` is not declared:
+Derive trigger orders are always limit orders carrying a trigger price, so
+there is no market on trigger type. Only `GTC` is declared for every type;
+`ioc`, `fok`, and `post_only` were never probed on the wire. `reduce_only`
+is forwarded for closing legs, and `position_id` targeting is rejected
+because the profile is net account mode only. Order level `take_profit` or
+`stop_loss` attachments are rejected; Derive models protection as owned
+reduce only trigger legs instead.
+
 ### Rejected order features
 
 The Kraken spot profile rejects these rather than approximating them:
@@ -591,6 +657,12 @@ The Gate linear swap profile rejects:
 - Order level `take_profit` or `stop_loss` attachments.
 - Any time in force outside the table above.
 
+The Derive linear swap profile rejects:
+
+- `position_id` targeting: the profile is net account mode only.
+- Order level `take_profit` or `stop_loss` attachments.
+- `STOP` orders and any time in force outside the table above.
+
 ### Client order IDs
 
 Kraken accepts a dashed or plain UUID verbatim, or free text of at most 18
@@ -609,6 +681,13 @@ adapter sends `t-` plus the URL-safe base64 of the UUID's 16 raw bytes. The
 encoding is reversible: a venue echo is rewritten back to the dashed UUID, and
 anything else is returned verbatim. Free text is rejected rather than
 truncated.
+
+Derive echoes the order `label` verbatim but caps it well under the 36
+characters of a dashed UUID, so the adapter sends the 32 lowercase hex
+characters of the UUID — the same reversible encoding shape as OKX and
+BingX. A venue echo is rewritten back to the dashed UUID; anything else,
+including the adapter's own `ute<hash>` protection labels, is left verbatim.
+Free text is rejected rather than truncated.
 
 ### Modify and cancel
 
@@ -664,7 +743,8 @@ fills = await engine.fetch_fills()
   swap instrument family explicitly, which the venue requires. A Gate leg id
   derives from the raw `open_time` field (`symbol:side:open_time_ms`); the REST
   `id` is a constant shared across contracts by margin tier and cannot identify
-  a leg.
+  a leg. A Derive leg id derives from `subaccount_id:symbol` because position
+  rows carry no venue id; reads fan out over every risk universe subaccount.
 - **Balances** are keyed by currency.
 - **Open orders** are keyed by client order ID where the venue echoes it. An
   order with no client order ID is keyed under a namespaced venue id so core's
@@ -673,7 +753,9 @@ fills = await engine.fetch_fills()
   and trigger listings and page with the venue `after` order id cursor; a page
   that makes no progress raises instead of returning a partial listing. Gate
   open orders likewise combine the regular and `price_orders` trigger spaces
-  and page with the venue `offset`/`limit` parameters.
+  and page with the venue `offset`/`limit` parameters. Derive open orders
+  combine the regular and `get_trigger_orders` listings across every
+  subaccount, because `get_order` answers only for open regular orders.
 - **Fills** are grouped by the client order ID they join to. Kraken trades carry
   the venue order id but not the client order ID, so fills join through open and
   closed order snapshots from the same pass. OKX fires a trigger into a child
@@ -683,7 +765,9 @@ fills = await engine.fetch_fills()
   known order maps or a direct `fetch_order` read of the finished price order,
   with `info.trade_id` on a finished listing as the last fallback. After a
   restart with no session state the trades listing falls back to the settle
-  scoped unfiltered call. Unjoined trades keep a namespaced venue key and
+  scoped unfiltered call. Derive fills join through the order `label` echo,
+  and a fired trigger settles in place so its fill carries the trigger's own
+  order id. Unjoined trades keep a namespaced venue key and
   still reconcile by `platform_fill_id`.
 
 Reads page through the venue with a bounded page budget. A malformed entry is
@@ -711,9 +795,10 @@ Private streams are implemented behind evidence, not assumed. A profile turns
 them on only when it certifies `STREAMS`; the adapter then builds the client
 from `ccxt.pro` instead of `ccxt.async_support`. A profile without that evidence
 stays on the REST client and reports stream methods as unavailable. OKX linear
-swaps in the demo environment and Gate linear swaps on the testnet certify
-`STREAMS`, so those profiles build `ccxt.pro`; other shipped profiles stay on
-the REST client. The OKX demo conformance harness validates the supervisor with
+swaps in the demo environment, Gate linear swaps on the testnet, BingX
+linear swaps in the demo environment, and Derive linear swaps on the testnet
+certify `STREAMS`; no other shipped profile does, and streams never downgrade
+silently to polling. The OKX demo conformance harness validates the supervisor with
 `--streams`, the position protection contract with `--protection`, and
 synthetic trailing with `--trailing`.
 
@@ -728,6 +813,18 @@ normalize to empty and REST `fetch_balance` stays authoritative. Trigger
 orders live on `futures.autoorders`, which is not subscribed; a resting
 trigger's lifecycle is covered by REST reconcile, proven by the recorded
 `--trigger-fire` and `--restart-backfill` runs.
+
+Derive streams carry documented limitations recorded in its certification
+record. `prepare_streams` pins `options['subaccount_id']` to the funded
+subaccount because the private channels are `<subaccount_id>.orders`/
+`.trades`/`.positions` — one subaccount each — so stream coverage is one
+margin pool while REST reads cover the whole wallet. The positions channel
+pushes balance deltas only, with no position id or prices, so every delta is
+dropped and REST `fetch_positions` stays authoritative. The balances
+channel is not subscribed at all: it is subaccount scoped while the unified
+account spans many, and it carries totals without the margin in use, so
+`supports_balance_stream` returns `False` and REST `fetch_balance` is the
+only balance source.
 
 The supervisor runs one task per channel the pinned class exposes:
 
@@ -815,24 +912,31 @@ truncated message cross the boundary.
   OKX linear swaps are usable only in the demo environment and only in net
   account mode, and are certified after the recorded demo runs. Gate linear
   swaps are usable only on the venue testnet and only in net account mode,
-  recorded as `sandbox_validated`.
+  recorded as `sandbox_validated`. BingX linear swaps are usable only in the
+  demo environment and only in net account mode. Derive linear swaps are
+  usable only on the venue testnet and only in net account mode.
 - Position protection is certified for OKX linear swaps in a net account by the
-  recorded demo run and for Gate linear swaps by the recorded testnet
-  `--protection` run. Every other reviewed profile is unsupported.
+  recorded demo run, for Gate linear swaps by the recorded testnet
+  `--protection` run, for BingX linear swaps by the recorded demo run, and for
+  Derive linear swaps by the recorded testnet run. Every other reviewed
+  profile is unsupported.
 - Native position scoped trailing is unsupported. Synthetic trailing is
-  certified over the OKX and Gate owned protection, and the matrix reports it
-  because both profiles certify protection and trailing.
+  certified over the OKX, Gate, BingX, and Derive owned protection, and the
+  matrix reports it because those profiles certify protection and trailing.
 - Fill backfill after a restart falls back to the settle scoped trades listing
   only when the adapter knows no symbols. If another symbol still has a
   position or open order, a fill for a symbol that closed while the adapter was
   down can be missed in the fill record and trigger order status. Position and
   balance reconciliation still heal the stored state.
 - Private streams run only for a profile that certifies `STREAMS`. OKX linear
-  swaps in the demo environment and Gate linear swaps on the testnet certify
-  it; other shipped profiles do not. Streams never downgrade silently to
-  polling. Gate position and balance channels are subscribed but publish
+  swaps in the demo environment, Gate linear swaps on the testnet, BingX
+  linear swaps in the demo environment, and Derive linear swaps on the testnet
+  certify it; other shipped profiles do not. Streams never downgrade silently
+  to polling. Gate position and balance channels are subscribed but publish
   nothing by design, and its trigger orders are covered by REST reconcile
-  rather than streams.
+  rather than streams. Derive subscribes orders, fills, and positions on one
+  pinned subaccount; position deltas are dropped and the balance channel is
+  not subscribed, so positions and balances are REST authoritative.
 - Symbol resolution is exact. Unknown, inactive, and ambiguous markets are
   rejected; the adapter does not guess a market from a similar name.
 - Only Kraken spot, OKX linear swap, and Gate linear swap order mapping is

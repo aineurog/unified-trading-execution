@@ -50,6 +50,20 @@ versioning once it reaches a stable API.
   authoritative, and the venue balance normalization strips the `USDT` alias
   the stream rows carry. Evidence lives at
   `packages/adapter-ccxt/certifications/bingx-swap-linear.md`.
+- Fifth entry in the shipped allowlist for Derive linear swaps on the venue
+  testnet, net account mode, recorded as `certified` after passing testnet
+  conformance runs. Margin is held in per risk universe subaccounts: every
+  private call is scoped to a `subaccount_id`, order placement resolves the
+  subaccount covering the instrument's risk universe, and account wide reads
+  fan out over every discovered subaccount. Trigger orders are limit orders
+  carrying a trigger price and settle in place, so there is no market on
+  trigger type; position identity is the derived `subaccount_id:symbol` leg
+  id; and fills join through the order `label` echo. Position protection
+  uses two owned reduce only trigger legs per position at mark basis, and
+  synthetic trailing is certified over that protection. Position deltas
+  carry no position identity and the balance channel is subaccount scoped
+  with totals only, so both stay REST authoritative. Evidence lives at
+  `packages/adapter-ccxt/certifications/derive-swap-linear.md`.
 - A capability matrix that enables a feature only when the profile certifies
   it and the implementation serves it. Denied and stale profiles enable
   nothing, and no feature is inferred from CCXT `has` flags.

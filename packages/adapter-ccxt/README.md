@@ -71,13 +71,31 @@ profit. The demo margin currency is VST; position stream deltas carry no
 position identity and stay REST authoritative. The recorded demo runs are at
 `certifications/bingx-swap-linear.md`.
 
+The fifth entry in the shipped allowlist is Derive linear swaps on the venue
+testnet, in net account mode, recorded as `certified`. Margin is held in per
+risk universe subaccounts: every private call is scoped to a `subaccount_id`,
+order placement resolves the subaccount covering the instrument's risk
+universe, and account wide reads fan out over every discovered subaccount.
+Trigger orders are limit orders carrying a trigger price and settle in place,
+so there is no market on trigger type; position identity is the derived
+`subaccount_id:symbol` leg id; and fills join through the order `label`
+echo. Position protection uses two owned reduce only trigger legs per
+position at mark basis, and synthetic trailing ratchets the stop while
+preserving the take profit. Position deltas carry no position identity and
+the balance channel is subaccount scoped with totals only, so both stay REST
+authoritative. The recorded testnet runs are at
+`certifications/derive-swap-linear.md`.
+
 Private streams are implemented behind `STREAMS` evidence: a profile that
 certifies them builds the client from `ccxt.pro` and supervises order, fill,
 balance, and position watches with reconnect and REST gap repair. OKX linear
-swaps in the demo environment, Gate linear swaps on the testnet, and BingX
-linear swaps in the demo environment certify `STREAMS`; no other shipped
-profile does, and streams never downgrade silently
-to polling. The demo conformance harness validates the supervisor with
+swaps in the demo environment, Gate linear swaps on the testnet, BingX
+linear swaps in the demo environment, and Derive linear swaps on the testnet
+certify `STREAMS`; no other shipped profile does, and streams never downgrade
+silently to polling. Derive subscribes orders, fills, and positions on one
+pinned subaccount and does not subscribe the balance channel at all; its
+position deltas are dropped and positions and balances stay REST
+authoritative. The demo conformance harness validates the supervisor with
 `--streams`.
 
 ## Installation
@@ -127,8 +145,9 @@ pytest packages/adapter-ccxt/tests/
 ```
 
 The suite covers profile selection, capability reporting, the venue behavior
-contract, Kraken spot, OKX linear swap, Gate linear swap, and BingX linear
-swap order translation, trigger orders, recovery, reconciliation, market data,
+contract, Kraken spot, OKX linear swap, Gate linear swap, BingX linear
+swap, and Derive linear swap order translation, trigger orders, recovery,
+reconciliation, market data,
 rate limits, the read
 only probe, private stream translation and supervision, the owned position
 protection contract, synthetic trailing over that protection, and the explicit
@@ -241,6 +260,45 @@ python packages/adapter-ccxt/conformance/bingx_swap_linear_demo.py --restart-bac
 
 `--trigger-fire-timeout` and `--trigger-fire-offset` tune the wait and trigger
 distance for the trigger passes.
+
+`conformance/derive_swap_linear_sandbox.py` is the operator run pass for the
+Derive linear swap testnet profile. It reads credentials from
+`DERIVE_TESTNET_WALLET_ADDRESS` and `DERIVE_TESTNET_PRIVATE_KEY` (an Ethereum
+keypair; the order signer is derived from the key) and never prints them.
+`DERIVE_TESTNET_SUBACCOUNT_ID` optionally pins one subaccount and
+`DERIVE_TESTNET_SIGNER_ADDRESS` pins a session key signer. The same mode
+flags apply:
+
+```bash
+# Read only: market resolution, balances, positions, open orders, fills
+python packages/adapter-ccxt/conformance/derive_swap_linear_sandbox.py
+
+# Place, read back, recover, and cancel a regular limit and a trigger order
+python packages/adapter-ccxt/conformance/derive_swap_linear_sandbox.py --execute
+
+# Also place a small market order and confirm a fill joins
+python packages/adapter-ccxt/conformance/derive_swap_linear_sandbox.py --market-order
+
+# Validate private streams for the shipped profile
+python packages/adapter-ccxt/conformance/derive_swap_linear_sandbox.py --streams
+
+# Exercise position TP/SL set, get, and clear on one opened position
+python packages/adapter-ccxt/conformance/derive_swap_linear_sandbox.py --protection
+
+# Exercise synthetic trailing over the owned protection on one opened position
+python packages/adapter-ccxt/conformance/derive_swap_linear_sandbox.py --trailing
+
+# Prove a fired trigger's fill joins back to the client id
+python packages/adapter-ccxt/conformance/derive_swap_linear_sandbox.py --trigger-fire
+
+# Prove a fresh adapter backfills fills after a restart with no session state
+python packages/adapter-ccxt/conformance/derive_swap_linear_sandbox.py --restart-backfill
+```
+
+`--symbol` pins a CCXT unified symbol; picking a symbol in a different risk
+universe (for example `XRP/USDC:USDC`) exercises the subaccount routing.
+`--trigger-fire-timeout` and `--trigger-fire-offset` tune the trigger
+passes.
 
 Every step prints one `PASS`, `FAIL`, or `SKIP` line, and the process exits non
 zero when a check fails. Resting orders are cancelled on exit. Add `--symbol`

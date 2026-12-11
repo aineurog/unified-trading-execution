@@ -223,8 +223,9 @@ class CcxtProfileRegistry:
 # environment, which is the substitute used because Kraken advertises no sandbox
 # at the pinned CCXT release. Gate linear swaps are validated against the
 # venue testnet at sandbox_validated. BingX linear swaps are validated
-# against the demo environment at certified. Bitget linear swaps stay out
-# of the shipped allowlist until their certification record exists.
+# against the demo environment at certified. Derive linear swaps are
+# validated against the venue testnet at certified. Bitget linear swaps stay
+# out of the shipped allowlist until their certification record exists.
 DEFAULT_PROFILE_REGISTRY = CcxtProfileRegistry(
     (
         ProfileCertification(
@@ -326,6 +327,45 @@ DEFAULT_PROFILE_REGISTRY = CcxtProfileRegistry(
                 "profit. Position stream deltas carry no position identity and "
                 "stay REST authoritative. Validated by the recorded demo "
                 "conformance runs."
+            ),
+        ),
+        ProfileCertification(
+            key=ExchangeProfileKey(
+                "derive",
+                CcxtMarketType.SWAP,
+                "linear",
+                CcxtEnvironment.SANDBOX,
+            ),
+            status=CertificationStatus.CERTIFIED,
+            capabilities=frozenset(
+                {
+                    ProfileCapability.ORDER_TYPES,
+                    ProfileCapability.CLIENT_ORDER_ID,
+                    ProfileCapability.POSITION_IDENTITY,
+                    ProfileCapability.RECONCILIATION,
+                    ProfileCapability.MARKET_DATA,
+                    ProfileCapability.PROTECTION,
+                    ProfileCapability.TRAILING,
+                    ProfileCapability.STREAMS,
+                }
+            ),
+            account_modes=frozenset({"net"}),
+            notes=(
+                "Derive linear swaps on the venue testnet, net account mode. "
+                "Margin is held in per risk universe subaccounts; every "
+                "private call is scoped to the subaccount covering the "
+                "instrument's risk universe. Trigger orders are limit orders "
+                "carrying a trigger price and settle in place when they fire, "
+                "so there is no market on trigger type and no parent child "
+                "pair. Position identity is the derived "
+                "subaccount:symbol leg id, and fills join through the order "
+                "label echo. Position protection uses two owned reduce only "
+                "trigger legs per position, and synthetic trailing ratchets "
+                "the stop while preserving the take profit. Position and "
+                "balance streams stay REST authoritative: position deltas "
+                "carry no position identity, and the balance channel is "
+                "subaccount scoped with totals only. Validated by the "
+                "recorded testnet conformance runs."
             ),
         ),
     )

@@ -29,6 +29,9 @@ GATE_LINEAR_SANDBOX = ExchangeProfileKey(
     "gate", CcxtMarketType.SWAP, "linear", CcxtEnvironment.SANDBOX
 )
 BINGX_LINEAR_DEMO = ExchangeProfileKey("bingx", CcxtMarketType.SWAP, "linear", CcxtEnvironment.DEMO)
+DERIVE_LINEAR_SANDBOX = ExchangeProfileKey(
+    "derive", CcxtMarketType.SWAP, "linear", CcxtEnvironment.SANDBOX
+)
 BITGET_LINEAR_DEMO = ExchangeProfileKey(
     "bitget", CcxtMarketType.SWAP, "linear", CcxtEnvironment.DEMO
 )
@@ -47,7 +50,12 @@ class TestShippedEnablement:
     def test_only_the_reviewed_profiles_are_usable(self) -> None:
         usable = {profile.key for profile in DEFAULT_PROFILE_REGISTRY.profiles if profile.is_usable}
 
-        assert usable == {OKX_LINEAR_DEMO, GATE_LINEAR_SANDBOX, BINGX_LINEAR_DEMO}
+        assert usable == {
+            OKX_LINEAR_DEMO,
+            GATE_LINEAR_SANDBOX,
+            BINGX_LINEAR_DEMO,
+            DERIVE_LINEAR_SANDBOX,
+        }
 
     def test_okx_certifies_exactly_the_reviewed_features(self) -> None:
         okx = DEFAULT_PROFILE_REGISTRY.resolve(OKX_LINEAR_DEMO, account_mode="net")
@@ -85,6 +93,22 @@ class TestShippedEnablement:
         bingx = DEFAULT_PROFILE_REGISTRY.resolve(BINGX_LINEAR_DEMO, account_mode="net")
 
         assert bingx.capabilities == frozenset(
+            {
+                ProfileCapability.ORDER_TYPES,
+                ProfileCapability.CLIENT_ORDER_ID,
+                ProfileCapability.POSITION_IDENTITY,
+                ProfileCapability.RECONCILIATION,
+                ProfileCapability.MARKET_DATA,
+                ProfileCapability.PROTECTION,
+                ProfileCapability.TRAILING,
+                ProfileCapability.STREAMS,
+            }
+        )
+
+    def test_derive_certifies_exactly_the_reviewed_features(self) -> None:
+        derive = DEFAULT_PROFILE_REGISTRY.resolve(DERIVE_LINEAR_SANDBOX, account_mode="net")
+
+        assert derive.capabilities == frozenset(
             {
                 ProfileCapability.ORDER_TYPES,
                 ProfileCapability.CLIENT_ORDER_ID,
@@ -140,6 +164,11 @@ class TestMarketAndEnvironmentScope:
             ExchangeProfileKey("bingx", CcxtMarketType.SWAP, "linear", CcxtEnvironment.LIVE),
             ExchangeProfileKey("bingx", CcxtMarketType.SWAP, "linear", CcxtEnvironment.SANDBOX),
             ExchangeProfileKey("bingx", CcxtMarketType.SWAP, "inverse", CcxtEnvironment.DEMO),
+            ExchangeProfileKey("derive", CcxtMarketType.SWAP, "linear"),
+            ExchangeProfileKey("derive", CcxtMarketType.SWAP, "linear", CcxtEnvironment.DEMO),
+            ExchangeProfileKey("derive", CcxtMarketType.SWAP, "linear", CcxtEnvironment.LIVE),
+            ExchangeProfileKey("derive", CcxtMarketType.SPOT, environment=CcxtEnvironment.SANDBOX),
+            ExchangeProfileKey("derive", CcxtMarketType.SWAP, "inverse", CcxtEnvironment.SANDBOX),
         ],
     )
     def test_unreviewed_variants_are_denied(self, key: ExchangeProfileKey) -> None:
