@@ -22,7 +22,7 @@ a live profile needs its own review.
 BingX offers a real demo environment at the pinned `ccxt==4.5.95` release, so
 linear swaps can be validated without live funds. The venue diverges enough
 from the unified default — a single order space where the venue derives the
-order type, parent-to-child trigger firing, `trade/fillHistory` fill joins,
+order type, parent to child trigger firing, `trade/fillHistory` fill joins,
 owned reduce only protection legs, and a venue balance shape CCXT parses
 incorrectly — to warrant its own behavior module, recorded here at
 `certified`.
@@ -80,8 +80,8 @@ stream or REST row never reports a phantom USDT balance.
 
 The profile permits only `net` account mode. The venue enforces one-way mode
 itself: `positionSide=LONG|SHORT` is rejected with "can only be BOTH", and a
-hedge toggle exists venue-side but is not reviewed. Position protection is
-gated on `account_mode=="net"` and a futures instrument.
+hedge toggle exists on the venue side but is not reviewed. Position
+protection is gated on `account_mode=="net"` and a futures instrument.
 
 ## Instruments
 
@@ -111,7 +111,7 @@ basis and `CONTRACT_PRICE` to `last`.
 
 ## Client order IDs
 
-Core issues a dashed UUIDv7. BingX accepts a free-form `clientOrderId` on
+Core issues a dashed UUIDv7. BingX accepts an arbitrary `clientOrderId` on
 both regular and trigger orders and echoes it as `clientOrderID` and
 `clientOrderId`. The adapter sends a reversible 32-hex encoding of the UUID
 bytes and rewrites venue echoes back to the dashed form so they join the
@@ -119,7 +119,7 @@ stored record after a restart. Free text is rejected rather than truncated.
 
 ## Trigger lifecycle
 
-A resting trigger fires into a child order, the same parent-to-child model
+A resting trigger fires into a child order, the same parent to child model
 Gate uses:
 
 - The child gets a new order id, executes at market, and inherits the
@@ -140,8 +140,8 @@ Gate uses:
   and filtered client side by the lookback timestamp, and an entry without a
   parseable timestamp is kept rather than silently dropped.
 - `fetch_order`/`trade/order` returns `109421` on filled orders and
-  transiently right after a cancel, so single-order reads fall back to the
-  open and finished listings; a cancel read-back retries and then scans.
+  transiently right after a cancel, so single order reads fall back to the
+  open and finished listings; a cancel read back retries and then scans.
 - Position entries carry the real venue `positionId`; no identity is
   derived.
 - Fills come from the raw `trade/fillHistory` endpoint rather than
@@ -153,11 +153,11 @@ Gate uses:
 - After a restart with no session state, the fill backfill discovers fill
   symbols from the order listing and reads `fillHistory` over the lookback
   window; the recorded `--restart-backfill` run proves both the regular and
-  the fired-trigger fills join to their client ids.
+  the fired trigger fills join to their client ids.
 
 ## Recovery
 
-A lookup tries the single-order endpoint first and falls back to the open
+A lookup tries the single order endpoint first and falls back to the open
 and finished listings when the venue answers `109421`. Absence is reported
 only when every lookup completes; any lookup failure raises, so an
 incomplete search is never reported as absence.
@@ -167,7 +167,7 @@ incomplete search is never reported as absence.
 The profile certifies `STREAMS`, so the shipped configuration builds
 `ccxt.pro` and supervises the private channels. Order lifecycle — including
 resting trigger `NEW`/`CANCELED`, fired child `FILLED`, and parent
-`TRIGGERED` — and per-fill pushes stream live; the recorded `--streams` and
+`TRIGGERED` — and per fill pushes stream live; the recorded `--streams` and
 `--trigger-fire` passes observed them on the demo venue.
 
 Channel limits, verified against raw payloads:
@@ -205,9 +205,9 @@ USDT swap with the quantity raised to venue minimums.
 
 Read only and `--execute --market-order` — connect, instrument resolution,
 ticker/candle/balance/position/order/fill probes, regular limit and trigger
-place, lookup, open listing, submission recovery, and cancel with read-back,
+place, lookup, open listing, submission recovery, and cancel with read back,
 market order fill join, and reduce only close: all checks passed. Cancel
-read-back retries absorb the venue's transient post-cancel `109421`.
+read back retries absorb the venue's transient `109421` right after a cancel.
 
 `--streams` — the supervisor published order open/cancel/fill transitions,
 fill ids, position, and balance events live before exit.
