@@ -222,8 +222,9 @@ class CcxtProfileRegistry:
 # passes a venue test. OKX linear swaps are validated against the demo
 # environment, which is the substitute used because Kraken advertises no sandbox
 # at the pinned CCXT release. Gate linear swaps are validated against the
-# venue testnet at sandbox_validated; Bitget linear swaps stay out of the
-# shipped allowlist until their certification record exists.
+# venue testnet at sandbox_validated. BingX linear swaps are validated
+# against the demo environment at certified. Bitget linear swaps stay out
+# of the shipped allowlist until their certification record exists.
 DEFAULT_PROFILE_REGISTRY = CcxtProfileRegistry(
     (
         ProfileCertification(
@@ -291,6 +292,40 @@ DEFAULT_PROFILE_REGISTRY = CcxtProfileRegistry(
                 "balance channels are subscribed but publish nothing by design, "
                 "and trigger orders are covered by REST reconcile only. "
                 "Validated by the recorded testnet conformance runs."
+            ),
+        ),
+        ProfileCertification(
+            key=ExchangeProfileKey(
+                "bingx",
+                CcxtMarketType.SWAP,
+                "linear",
+                CcxtEnvironment.DEMO,
+            ),
+            status=CertificationStatus.CERTIFIED,
+            capabilities=frozenset(
+                {
+                    ProfileCapability.ORDER_TYPES,
+                    ProfileCapability.CLIENT_ORDER_ID,
+                    ProfileCapability.POSITION_IDENTITY,
+                    ProfileCapability.RECONCILIATION,
+                    ProfileCapability.MARKET_DATA,
+                    ProfileCapability.PROTECTION,
+                    ProfileCapability.TRAILING,
+                    ProfileCapability.STREAMS,
+                }
+            ),
+            account_modes=frozenset({"net"}),
+            notes=(
+                "BingX linear swaps in the demo environment, net account mode. "
+                "Trigger orders share the regular order space and fire into a "
+                "child order that inherits the client order id and carries the "
+                "triggerOrderId backlink. Position identity is the venue "
+                "positionId, and fills join through trade/fillHistory. Position "
+                "protection uses owned reduce only market on trigger legs, and "
+                "synthetic trailing ratchets the stop while preserving the take "
+                "profit. Position stream deltas carry no position identity and "
+                "stay REST authoritative. Validated by the recorded demo "
+                "conformance runs."
             ),
         ),
     )

@@ -37,6 +37,19 @@ versioning once it reaches a stable API.
   channels while position and balance channels stay subscribed but publish
   nothing by design, and trigger orders are covered by REST reconcile only.
   Evidence lives at `packages/adapter-ccxt/certifications/gate-swap-linear.md`.
+- Fourth entry in the shipped allowlist for BingX linear swaps in the demo
+  environment, net account mode, recorded as `certified` after passing demo
+  conformance runs. Regular and trigger orders share one order space and the
+  venue derives the order type; a trigger fires into a child order that
+  inherits the client order id and carries the `triggerOrderId` backlink;
+  position identity is the real venue `positionId`; and fills join through
+  the raw `trade/fillHistory` endpoint. Position protection uses owned reduce
+  only market on trigger legs bound at the position level, and synthetic
+  trailing is certified over that protection. The demo margin currency is VST,
+  position stream deltas carry no position identity and stay REST
+  authoritative, and the venue balance normalization strips the `USDT` alias
+  the stream rows carry. Evidence lives at
+  `packages/adapter-ccxt/certifications/bingx-swap-linear.md`.
 - A capability matrix that enables a feature only when the profile certifies
   it and the implementation serves it. Denied and stale profiles enable
   nothing, and no feature is inferred from CCXT `has` flags.

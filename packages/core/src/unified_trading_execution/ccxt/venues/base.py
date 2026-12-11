@@ -47,7 +47,11 @@ from unified_trading_execution.ccxt.reconciliation import (
     trade_order_id,
     translate_open_order,
 )
-from unified_trading_execution.ccxt.streams import order_from_stream, position_from_stream
+from unified_trading_execution.ccxt.streams import (
+    fill_from_stream,
+    order_from_stream,
+    position_from_stream,
+)
 from unified_trading_execution.errors import (
     OrderNotFoundError,
     PlatformConnectionError,
@@ -59,6 +63,7 @@ from unified_trading_execution.types.enums import OrderType
 from unified_trading_execution.types.instrument import Instrument
 from unified_trading_execution.types.market_data import Ticker
 from unified_trading_execution.types.order import (
+    FillRecord,
     OrderModification,
     OrderRecord,
     OrderRecoveryContext,
@@ -290,6 +295,16 @@ class VenueBehavior:
             exchange_id=self._exchange_id,
         )
 
+    def translate_stream_fill(
+        self,
+        entry: Mapping[str, object],
+        *,
+        instrument: Instrument,
+        client_order_id: str,
+    ) -> FillRecord:
+        """Translate one streamed trade into a fill."""
+        return fill_from_stream(entry, instrument=instrument, client_order_id=client_order_id)
+
     def resolve_fill_client_order_id(
         self,
         trade: Mapping[str, object],
@@ -473,6 +488,10 @@ class VenueBehavior:
     def normalize_balance_entry(self, entry: Mapping[str, object]) -> Mapping[str, object]:
         """Return a balance entry with venue specific residuals normalized."""
         return entry
+
+    def normalize_balance_response(self, response: Mapping[str, object]) -> Mapping[str, object]:
+        """Return a REST ``fetch_balance`` response with venue residuals normalized."""
+        return response
 
     # ------------------------------------------------------------------
     # Position protection

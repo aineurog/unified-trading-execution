@@ -739,3 +739,164 @@ def _gate_basis(value: object) -> TrailingBasis | None:
     except (TypeError, ValueError):
         return None
     return _GATE_PRICE_TYPE_BASES.get(price_type)
+
+
+# ---------------------------------------------------------------------------
+# BingX linear swap position protection (owned trigger legs)
+# ---------------------------------------------------------------------------
+#
+# BingX has no position TPSL object; position rows carry no protection
+# fields. Protection is two ordinary trigger orders per position — a
+# ``STOP_MARKET`` leg and a ``TAKE_PROFIT_MARKET`` leg — each reduce only at
+# market on trigger, placed through the ``stopLossPrice``/``takeProfitPrice``
+# order params which the venue binds to the open position. Ownership is
+# marked by a deterministic ``ute<hash>`` client id so reads and clears
+# survive a restart without local state.
+
+_BINGX_PROTECTION_ID_PATTERN = re.compile(
+    rf"^{_PROTECTION_ID_PREFIX}[0-9a-f]{{{_POSITION_HASH_CHARS}}}"
+    rf"[ts][0-9a-f]{{{_CONTENT_HASH_CHARS}}}$"
+)
+_BINGX_WORKING_TYPES: dict[TrailingBasis, str] = {
+    TrailingBasis.LAST: "CONTRACT_PRICE",
+    TrailingBasis.MARK: "MARK_PRICE",
+}
+_BINGX_TYPE_BASES: dict[str, TrailingBasis] = {
+    value: key for key, value in _BINGX_WORKING_TYPES.items()
+}
+_BINGX_MASK_TAKE_PROFIT = "t"
+_BINGX_MASK_STOP_LOSS = "s"
+_BINGX_ID_MASK_INDEX = len(_PROTECTION_ID_PREFIX) + _POSITION_HASH_CHARS
+_BINGX_TRIGGER_TYPES = frozenset({"STOP_MARKET", "STOP", "TAKE_PROFIT_MARKET", "TAKE_PROFIT"})
+
+
+def bingx_protection_prefix(position_id: str) -> str:
+    """Return the client id prefix marking orders owned for one BingX position."""
+    return _protection_prefix(position_id)
+
+
+def bingx_protection_client_order_ids(
+    position_id: str,
+    *,
+    take_profit_price: str | None = None,
+    stop_loss_price: str | None = None,
+    take_profit_type: str | None = None,
+    stop_loss_type: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Return the ``clientOrderId`` values for one position's two protective legs.
+
+    Each side gets a deterministic id carrying the position prefix, a side
+    mask, and a hash of that side's trigger content, so an unchanged request
+    stays idempotent and a reprice gets fresh ids.
+    """
+    prefix = _protection_prefix(position_id)
+    take_profit_id = stop_loss_id = None
+    if take_profit_price is not None:
+        content = f"tp={take_profit_price}|tpType={take_profit_type or ''}"
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        take_profit_id = f"{prefix}{_BINGX_MASK_TAKE_PROFIT}{digest[:_CONTENT_HASH_CHARS]}"
+    if stop_loss_price is not None:
+        content = f"sl={stop_loss_price}|slType={stop_loss_type or ''}"
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        stop_loss_id = f"{prefix}{_BINGX_MASK_STOP_LOSS}{digest[:_CONTENT_HASH_CHARS]}"
+    if take_profit_id is None and stop_loss_id is None:
+        raise ValueError("at least one protective side is required")
+    return take_profit_id, stop_loss_id
+
+
+def bingx_working_type(basis: TrailingBasis | None) -> str | None:
+    """Return the venue ``workingType`` for a basis, or ``None`` for the default."""
+    if basis is None:
+        return None
+    working_type = _BINGX_WORKING_TYPES.get(basis)
+    if working_type is None:
+        raise PlatformError(f"BingX trigger basis {basis.value!r} is not supported")
+    return working_type
+
+
+def bingx_is_protection_id(candidate: object) -> bool:
+    """Whether a client order id value belongs to the BingX protection scheme.
+
+    User client ids are UUIDs sent as 32 hex characters, which can never
+    match the ``ute<hash>`` shape, so the pattern alone is sufficient to
+    recognize a leg without knowing its position.
+    """
+    return (
+        isinstance(candidate, str) and _BINGX_PROTECTION_ID_PATTERN.fullmatch(candidate) is not None
+    )
+
+
+def is_bingx_protection_entry(entry: Mapping[str, object], *, position_id: str) -> bool:
+    """Whether *entry* is one of the adapter's protective orders for *position_id*."""
+    candidate = entry_client_order_id(entry, exchange_id="bingx")
+    return (
+        bingx_is_protection_id(candidate)
+        and isinstance(candidate, str)
+        and candidate.startswith(bingx_protection_prefix(position_id))
+    )
+
+
+def parse_bingx_protection_entry(entry: Mapping[str, object]) -> ParsedProtection:
+    """Read one owned BingX protective trigger order.
+
+    The side mask inside the deterministic client id says whether the leg is
+    the take profit or the stop loss; the raw ``info.type`` says which venue
+    trigger type it is and ``info.stopPrice``/``info.workingType`` carry the
+    trigger. A limit execution price is rejected because the adapter only
+    places market on trigger legs.
+    """
+    info = entry.get("info")
+    if not isinstance(info, Mapping):
+        raise PlatformError("BingX protective order is missing its raw payload")
+
+    candidate = entry_client_order_id(entry, exchange_id="bingx")
+    if not isinstance(candidate, str) or _BINGX_PROTECTION_ID_PATTERN.fullmatch(candidate) is None:
+        raise PlatformError(f"BingX protective order has an unreadable client id: {candidate!r}")
+    mask = candidate[_BINGX_ID_MASK_INDEX]
+    if mask not in (_BINGX_MASK_TAKE_PROFIT, _BINGX_MASK_STOP_LOSS):
+        raise PlatformError(f"BingX protective order has an unreadable side mask: {candidate!r}")
+
+    raw_type = info.get("type")
+    if not isinstance(raw_type, str) or raw_type.strip().upper() not in _BINGX_TRIGGER_TYPES:
+        raise PlatformError(
+            f"BingX protective order has unsupported type {raw_type!r}; "
+            "only market on trigger is supported"
+        )
+    venue_type = raw_type.strip().upper()
+    if venue_type in ("STOP", "TAKE_PROFIT"):
+        raise PlatformError(
+            "BingX protective order uses a limit execution price; "
+            "only market on trigger is supported"
+        )
+
+    raw_price = info.get("stopPrice")
+    if raw_price in (None, ""):
+        raise PlatformError("BingX protective order is missing its trigger price")
+    price = _positive_decimal(raw_price, "trigger price")
+    basis = _bingx_basis(info.get("workingType"))
+    attachment = TpSlAttachment(trigger_price=price)
+    if mask == _BINGX_MASK_TAKE_PROFIT:
+        if venue_type != "TAKE_PROFIT_MARKET":
+            raise PlatformError(
+                f"BingX protective order side mask disagrees with type {venue_type!r}"
+            )
+        return ParsedProtection(
+            take_profit=attachment,
+            stop_loss=None,
+            take_profit_basis=basis,
+            stop_loss_basis=None,
+        )
+    if venue_type != "STOP_MARKET":
+        raise PlatformError(f"BingX protective order side mask disagrees with type {venue_type!r}")
+    return ParsedProtection(
+        take_profit=None,
+        stop_loss=attachment,
+        take_profit_basis=None,
+        stop_loss_basis=basis,
+    )
+
+
+def _bingx_basis(value: object) -> TrailingBasis | None:
+    if not isinstance(value, str):
+        return None
+    return _BINGX_TYPE_BASES.get(value.strip().upper())
