@@ -30,6 +30,13 @@ an exact reviewed profile, and the profile must be usable.
     nothing by design, and trigger orders are covered by REST reconcile rather
     than streams; see the certification record for the full evidence.
 
+    The fourth entry in the shipped allowlist is BingX linear swaps in the
+    demo environment, recorded as `certified` after the recorded demo
+    conformance runs. It is usable only against the BingX demo environment,
+    only in net account mode, and settles in VST. Position stream deltas carry
+    no position identity and stay REST authoritative; see the certification
+    record for the full evidence.
+
 ## Installation
 
 The adapter ships inside the core distribution. Install the `ccxt` extra to get
@@ -82,13 +89,14 @@ The features are `order_types`, `client_order_id`, `position_identity`,
 Certification is per feature: a profile can certify orders and market data while
 leaving protection or streams unsupported.
 
-The shipped allowlist contains three entries:
+The shipped allowlist contains four entries:
 
 | Profile | Status | Usable |
 | --- | --- | --- |
 | Kraken spot, live | `candidate` | No |
 | OKX linear swaps, demo, net account mode | `certified` | Yes |
 | Gate linear swaps, sandbox (testnet), net account mode | `sandbox_validated` | Yes |
+| BingX linear swaps, demo, net account mode | `certified` | Yes |
 
 Because a `candidate` profile is denied, this raises:
 
@@ -187,8 +195,9 @@ points, so a venue module holds its overrides and nothing else.
 Bindings live in one static map in
 `unified_trading_execution/ccxt/venues/__init__.py`. The reviewed profiles
 bind Kraken spot to `KrakenSpotBehavior`, OKX linear swap to
-`OkxLinearSwapBehavior`, Bitget linear swap to `BitgetLinearSwapBehavior`, and
-Gate linear swap to `GateLinearSwapBehavior`.
+`OkxLinearSwapBehavior`, Bitget linear swap to `BitgetLinearSwapBehavior`,
+Gate linear swap to `GateLinearSwapBehavior`, and BingX linear swap to
+`BingXLinearSwapBehavior`.
 A profile with no entry keeps the unified default in `venues/base.py`, which is
 the generic path every venue starts from.
 
@@ -317,6 +326,12 @@ Gate provides only a testnet, reached through `set_sandbox_mode` against
 A `sandbox` profile is the only Gate profile that is not live; `live` is not
 shipped and would need its own review.
 
+BingX provides only a demo environment, reached through `set_sandbox_mode`
+against `open-api-vst.bingx.com` with private streams on the demo WebSocket
+host. The demo account margin currency is VST rather than USDT. A `demo`
+profile is the only BingX profile that is not live; `live` is not shipped and
+would need its own review.
+
 ## Capability matrix
 
 The capability matrix is the runtime source of truth for what a profile can
@@ -428,12 +443,38 @@ fallback. After a restart with no session state, the fill backfill falls back to
 the settle scoped trades listing, proven by the recorded `--restart-backfill`
 testnet run.
 
+### BingX linear swap demo capability answer
+
+| Capability | BingX linear swaps today |
+| --- | --- |
+| Order types | `MARKET`, `LIMIT`, `STOP`, `STOP_LIMIT` |
+| Client order ID | Round trips through `clientOrderId` as a reversible 32-hex encoding |
+| Position identity | The real venue `positionId`, net mode only |
+| Reconciliation | Balances, open orders, `fullOrder` history, `trade/fillHistory` fills, trigger joins, restart backfill |
+| Market data | Ticker and candles |
+| Position protection | Certified: owned reduce only market on trigger legs bound at the position level, `last` or `mark` basis |
+| Native trailing | Explicitly unsupported: the venue has no trailing surface |
+| Synthetic trailing | Certified through the owned protection |
+| Private streams | Certified for orders, fills, and balance; positions are deltas only and stay REST authoritative |
+
+BingX keeps regular and trigger orders in a single order space and derives the
+venue order type from the request fields. A trigger fires into a child order
+that inherits the client order id and carries a `triggerOrderId` backlink to
+the parent; `fetch_order` on the parent resolves to the child, and the order
+stream reports the child `FILLED` before the parent `TRIGGERED`. Fills join
+through the raw `trade/fillHistory` endpoint, which carries `tradeId`,
+`clientOrderID`, and `orderId`; the unified `fetch_my_trades` lacks both the
+client id and the trade id. The demo margin currency is VST, and the venue
+balance normalization strips the `USDT` alias the stream rows carry.
+
 Profiles without a proven set, get, and clear behavior — Kraken spot and Bitget
 linear swaps — raise `NotImplementedError` instead of reporting a false
 absence. Gate linear swaps implement the protection lifecycle as owned trigger
 orders and certify `PROTECTION` and `TRAILING` from the recorded testnet runs:
 set, read back, side preservation, clear, and a trailing ratchet that preserves
-the take profit. Native position scoped trailing is unsupported for every
+the take profit. BingX linear swaps certify the same contract from the
+recorded demo runs with owned reduce only market on trigger legs bound at the
+position level. Native position scoped trailing is unsupported for every
 reviewed profile; synthetic trailing is reported when the profile certifies
 protection and trailing and the protection can set a stop while preserving the
 unmentioned side.

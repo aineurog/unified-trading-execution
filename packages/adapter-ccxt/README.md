@@ -59,11 +59,24 @@ reconcile only. The recorded testnet runs are at
 `certifications/gate-swap-linear.md`. Position protection and synthetic
 trailing are certified from the recorded `--protection` and `--trailing` runs.
 
+The fourth entry in the shipped allowlist is BingX linear swaps in the demo
+environment, in net account mode, recorded as `certified`. Regular and trigger
+orders share one order space and the venue derives the order type; a trigger
+fires into a child order that inherits the client order id and carries the
+`triggerOrderId` backlink; position identity is the real venue `positionId`;
+and fills join through the raw `trade/fillHistory` endpoint. Position
+protection uses owned reduce only market on trigger legs bound at the position
+level, and synthetic trailing ratchets the stop while preserving the take
+profit. The demo margin currency is VST; position stream deltas carry no
+position identity and stay REST authoritative. The recorded demo runs are at
+`certifications/bingx-swap-linear.md`.
+
 Private streams are implemented behind `STREAMS` evidence: a profile that
 certifies them builds the client from `ccxt.pro` and supervises order, fill,
 balance, and position watches with reconnect and REST gap repair. OKX linear
-swaps in the demo environment and Gate linear swaps on the testnet certify
-`STREAMS`; no other shipped profile does, and streams never downgrade silently
+swaps in the demo environment, Gate linear swaps on the testnet, and BingX
+linear swaps in the demo environment certify `STREAMS`; no other shipped
+profile does, and streams never downgrade silently
 to polling. The demo conformance harness validates the supervisor with
 `--streams`.
 
@@ -114,8 +127,9 @@ pytest packages/adapter-ccxt/tests/
 ```
 
 The suite covers profile selection, capability reporting, the venue behavior
-contract, Kraken spot, OKX linear swap, and Gate linear swap order translation,
-trigger orders, recovery, reconciliation, market data, rate limits, the read
+contract, Kraken spot, OKX linear swap, Gate linear swap, and BingX linear
+swap order translation, trigger orders, recovery, reconciliation, market data,
+rate limits, the read
 only probe, private stream translation and supervision, the owned position
 protection contract, synthetic trailing over that protection, and the explicit
 unsupported native trailing contract. It uses deterministic fakes for the
@@ -194,6 +208,39 @@ the adapter, reconnects a fresh one, lets the venue resolve the trigger while
 down, and polls `fetch_fills` until both the regular fill and the spawned
 child's fill join to their client ids. `--trigger-fire-timeout` and
 `--trigger-fire-offset` tune the wait and trigger distance.
+
+`conformance/bingx_swap_linear_demo.py` is the operator run pass for the BingX
+linear swap demo profile. It reads credentials from `BINGX_TESTNET_API_KEY` and
+`BINGX_TESTNET_API_SECRET` and never prints them. The same mode flags apply:
+
+```bash
+# Read only: market resolution, balances, positions, open orders, fills
+python packages/adapter-ccxt/conformance/bingx_swap_linear_demo.py
+
+# Place, read back, recover, and cancel a regular limit and a trigger order
+python packages/adapter-ccxt/conformance/bingx_swap_linear_demo.py --execute
+
+# Also place a small market order and confirm a fill joins
+python packages/adapter-ccxt/conformance/bingx_swap_linear_demo.py --market-order
+
+# Validate private streams for the shipped profile
+python packages/adapter-ccxt/conformance/bingx_swap_linear_demo.py --streams
+
+# Exercise position TP/SL set, get, and clear on one opened position
+python packages/adapter-ccxt/conformance/bingx_swap_linear_demo.py --protection
+
+# Exercise synthetic trailing over the owned protection on one opened position
+python packages/adapter-ccxt/conformance/bingx_swap_linear_demo.py --trailing
+
+# Prove a fired trigger's fill joins back to the client id
+python packages/adapter-ccxt/conformance/bingx_swap_linear_demo.py --trigger-fire
+
+# Prove a fresh adapter backfills fills after a restart with no session state
+python packages/adapter-ccxt/conformance/bingx_swap_linear_demo.py --restart-backfill
+```
+
+`--trigger-fire-timeout` and `--trigger-fire-offset` tune the wait and trigger
+distance for the trigger passes.
 
 Every step prints one `PASS`, `FAIL`, or `SKIP` line, and the process exits non
 zero when a check fails. Resting orders are cancelled on exit. Add `--symbol`

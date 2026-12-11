@@ -35,6 +35,7 @@ the venue environment.
 | --- | --- | --- |
 | [okx-swap-linear.md](okx-swap-linear.md) | OKX linear swaps, demo, net account mode | `certified` |
 | [gate-swap-linear.md](gate-swap-linear.md) | Gate linear swaps, testnet, net account mode | `sandbox_validated` |
+| [bingx-swap-linear.md](bingx-swap-linear.md) | BingX linear swaps, demo, net account mode | `certified` |
 | Kraken spot | Kraken spot, live | `candidate` (no record yet) |
 
 Kraken spot remains a `candidate` in the shipped allowlist and has no
@@ -105,7 +106,6 @@ venue advertises, not what this adapter certifies.
 | `binancecoinm` | swap, future | candidate (denied) |
 | `binanceus` | spot | candidate (denied) |
 | `binanceusdm` | swap, future | candidate (denied) |
-| `bingx` | spot, swap | candidate (denied) |
 | `bit2c` | spot | candidate (denied) |
 | `bit2me` | spot | candidate (denied) |
 | `bitbank` | spot | candidate (denied) |
