@@ -92,6 +92,16 @@ _BINGX_TIME_IN_FORCE: dict[OrderType, frozenset[TimeInForce]] = {
     OrderType.STOP_LIMIT: frozenset({TimeInForce.GTC}),
 }
 
+# Derive trigger orders are always limit orders carrying a ``trigger_price``;
+# there is no market on trigger order type, so unified STOP is not declared.
+# Only ``gtc`` was verified on the wire; ``ioc``/``fok``/``post_only`` stay
+# undeclared until probed.
+_DERIVE_TIME_IN_FORCE: dict[OrderType, frozenset[TimeInForce]] = {
+    OrderType.MARKET: frozenset({TimeInForce.GTC}),
+    OrderType.LIMIT: frozenset({TimeInForce.GTC}),
+    OrderType.STOP_LIMIT: frozenset({TimeInForce.GTC}),
+}
+
 _KRANKEN_STATUS: dict[str, OrderStatus] = {
     "pending": OrderStatus.PENDING,
     "pending_new": OrderStatus.PENDING,
@@ -155,6 +165,23 @@ _BINGX_STATUS: dict[str, OrderStatus] = {
     "triggered": OrderStatus.FILLED,
     "canceled": OrderStatus.CANCELLED,
     "cancelled": OrderStatus.CANCELLED,
+    "expired": OrderStatus.EXPIRED,
+    "rejected": OrderStatus.REJECTED,
+    "failed": OrderStatus.REJECTED,
+}
+
+# Derive reports the raw lifecycle in ``info.order_status``: ``open`` and
+# ``untriggered`` for resting orders (regular and trigger), ``filled``,
+# ``cancelled``, and ``expired`` for terminal rows in ``get_order_history``.
+_DERIVE_STATUS: dict[str, OrderStatus] = {
+    "open": OrderStatus.OPEN,
+    "untriggered": OrderStatus.OPEN,
+    "pending": OrderStatus.OPEN,
+    "partially_filled": OrderStatus.PARTIALLY_FILLED,
+    "partial": OrderStatus.PARTIALLY_FILLED,
+    "filled": OrderStatus.FILLED,
+    "cancelled": OrderStatus.CANCELLED,
+    "canceled": OrderStatus.CANCELLED,
     "expired": OrderStatus.EXPIRED,
     "rejected": OrderStatus.REJECTED,
     "failed": OrderStatus.REJECTED,
@@ -356,6 +383,38 @@ def from_bingx_client_order_id(candidate: str) -> str:
     return candidate
 
 
+def to_derive_client_order_id(client_order_id: str) -> str:
+    """Return a Derive accepted ``label`` for a unified client order ID.
+
+    Derive echoes ``label`` verbatim on orders, trades, history, and streams,
+    but the venue caps it well under the 36 characters of a dashed UUID. A
+    dashed or plain UUID is sent as its 32 lowercase hex characters —
+    reversible so a venue echo joins back to the stored record after a
+    restart. Free text is rejected rather than truncated, because
+    truncation would break the round trip on restart.
+    """
+    if _UUID_DASHED.fullmatch(client_order_id) or _UUID_PLAIN.fullmatch(client_order_id):
+        return client_order_id.replace("-", "").lower()
+    raise InvalidOrderError(
+        "Derive client_order_id must be a UUID; Derive ``label`` accepts at "
+        "most 32 alphanumeric characters and the adapter never truncates an "
+        "identifier"
+    )
+
+
+def from_derive_client_order_id(candidate: str) -> str:
+    """Return the unified form of a Derive ``label``.
+
+    A 32 character hex value is rewritten as the dashed UUID core issued, so a
+    venue echo joins back to the stored record. Anything else — including the
+    adapter's own ``ute<hash>`` protection ids — is left verbatim.
+    """
+    if _OKX_HEX.fullmatch(candidate):
+        text = candidate.lower()
+        return f"{text[0:8]}-{text[8:12]}-{text[12:16]}-{text[16:20]}-{text[20:32]}"
+    return candidate
+
+
 def to_venue_client_order_id(exchange_id: str, client_order_id: str) -> str:
     """Return the client order ID shape the profile's venue accepts."""
     if exchange_id == "kraken":
@@ -368,6 +427,8 @@ def to_venue_client_order_id(exchange_id: str, client_order_id: str) -> str:
         return to_gate_client_order_id(client_order_id)
     if exchange_id == "bingx":
         return to_bingx_client_order_id(client_order_id)
+    if exchange_id == "derive":
+        return to_derive_client_order_id(client_order_id)
     raise UnsupportedProfileError(
         f"CCXT client order ID mapping is not certified for {exchange_id!r}"
     )
@@ -428,6 +489,21 @@ def entry_client_order_id(
                 return from_gate_client_order_id(raw_text.strip())
         return None
 
+    if exchange_id == "derive":
+        # Derive echoes the id as ``label`` on order rows and ``info.label``
+        # on trade rows; the unified ``clientOrderId`` field is populated on
+        # orders but never on trades, so the raw label is the fallback.
+        candidate = entry.get("clientOrderId")
+        if isinstance(candidate, str) and candidate.strip():
+            return from_derive_client_order_id(candidate.strip())
+        info = entry.get("info")
+        if isinstance(info, Mapping):
+            for key in ("label", "clientOrderId", "client_order_id"):
+                raw_id = info.get(key)
+                if isinstance(raw_id, str) and raw_id.strip():
+                    return from_derive_client_order_id(raw_id.strip())
+        return None
+
     if exchange_id == "bingx":
         # BingX echoes the id as ``clientOrderID``/``clientOrderId``/``c``
         # across REST rows, fill rows, and stream pushes; every shape carries
@@ -464,7 +540,7 @@ def is_same_client_order_id(
     """
     if not isinstance(candidate, str):
         return False
-    if exchange_id in ("okx", "bitget", "bingx"):
+    if exchange_id in ("okx", "bitget", "bingx", "derive"):
         return _okx_id_key(candidate) == _okx_id_key(expected)
     if exchange_id == "gate":
         return _gate_id_key(candidate) == _gate_id_key(expected)
@@ -525,6 +601,14 @@ def build_order_request(
         )
     if exchange_id == "bingx":
         return _build_bingx_request(
+            order,
+            symbol=symbol,
+            amount=amount,
+            price=price,
+            stop_price=stop_price,
+        )
+    if exchange_id == "derive":
+        return _build_derive_request(
             order,
             symbol=symbol,
             amount=amount,
@@ -846,6 +930,73 @@ def _build_bingx_request(
     )
 
 
+def _build_derive_request(
+    order: UnifiedOrder,
+    *,
+    symbol: str,
+    amount: str,
+    price: str | None,
+    stop_price: str | None,
+) -> CcxtOrderRequest:
+    client_order_id = order.client_order_id
+    if client_order_id is None:
+        raise InvalidOrderError("Core must assign client_order_id before CCXT order placement")
+    if order.position_id is not None:
+        raise UnsupportedOrderTypeError(
+            "Derive linear swap order placement cannot target a position_id; "
+            "the profile is certified for net position mode"
+        )
+    if order.take_profit is not None or order.stop_loss is not None:
+        raise UnsupportedOrderTypeError(
+            "Derive order level take_profit/stop_loss attachments are not certified"
+        )
+    if order.order_type not in _DERIVE_TIME_IN_FORCE:
+        raise UnsupportedOrderTypeError(
+            f"Derive linear swap does not support {order.order_type.value} orders; "
+            "the venue has no market on trigger order type"
+        )
+    supported = _DERIVE_TIME_IN_FORCE[order.order_type]
+    if order.time_in_force not in supported:
+        raise UnsupportedOrderTypeError(
+            f"Derive linear swap {order.order_type.value} orders do not support "
+            f"time_in_force={order.time_in_force.value}"
+        )
+
+    venue_id = to_derive_client_order_id(client_order_id)
+    params: dict[str, object] = {"clientOrderId": venue_id}
+    if order.order_type is OrderType.STOP_LIMIT:
+        if stop_price is None:
+            raise InvalidOrderError("stop_price is required for stop orders")
+        # CCXT maps triggerPrice to trigger_type='stoploss' at mark; the venue
+        # has no attached TP/SL, so protection is owned legs instead.
+        params["triggerPrice"] = stop_price
+        params["trigger_price_type"] = "mark"
+    if order.reduce_only:
+        params["reduceOnly"] = True
+
+    if order.order_type is OrderType.MARKET:
+        # Derive signs ``limit_price`` into every order as the worst acceptable
+        # price; the venue behavior substitutes the live bound before the call.
+        return CcxtOrderRequest(
+            symbol=symbol,
+            order_type="market",
+            side="buy" if order.side is OrderSide.BUY else "sell",
+            amount=amount,
+            price=None,
+            params=params,
+        )
+    if price is None:
+        raise InvalidOrderError("price is required for limit orders")
+    return CcxtOrderRequest(
+        symbol=symbol,
+        order_type="limit",
+        side="buy" if order.side is OrderSide.BUY else "sell",
+        amount=amount,
+        price=price,
+        params=params,
+    )
+
+
 def parse_order_result(
     entry: Mapping[str, object],
     *,
@@ -932,6 +1083,10 @@ def map_order_status(
             raw_status = info.get("X") or info.get("status") or info.get("orderStatus")
             if isinstance(raw_status, str) and raw_status.strip():
                 return _map_status_text(raw_status, _BINGX_STATUS, source="BingX")
+        elif exchange_id == "derive":
+            raw_status = info.get("order_status")
+            if isinstance(raw_status, str) and raw_status.strip():
+                return _map_status_text(raw_status, _DERIVE_STATUS, source="Derive")
         else:
             raw_status = info.get("status")
             if raw_status is not None:
@@ -992,10 +1147,12 @@ def _require_supported_profile(
         return
     if exchange_id == "bingx" and market_type is CcxtMarketType.SWAP and subtype == "linear":
         return
+    if exchange_id == "derive" and market_type is CcxtMarketType.SWAP and subtype == "linear":
+        return
     raise UnsupportedProfileError(
         "CCXT order mapping is certified only for Kraken spot, OKX linear swaps, "
-        f"Bitget linear swaps, Gate linear swaps, and BingX linear swaps; refusing "
-        f"{exchange_id!r} {market_type.value} subtype {subtype!r}"
+        f"Bitget linear swaps, Gate linear swaps, BingX linear swaps, and Derive "
+        f"linear swaps; refusing {exchange_id!r} {market_type.value} subtype {subtype!r}"
     )
 
 

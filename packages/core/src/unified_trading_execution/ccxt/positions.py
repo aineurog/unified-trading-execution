@@ -178,6 +178,38 @@ def apply_gate_position_identity(position: Position, entry: Mapping[str, object]
     return replace(position, position_id=position_id)
 
 
+def derive_position_leg_id(entry: Mapping[str, object]) -> str | None:
+    """Return the derived leg id for a Derive position entry, or ``None``.
+
+    Derive reports ``id=None`` and ``creation_timestamp=0``, so no venue
+    identifier or open time exists to qualify a leg. One-way mode keeps
+    exactly one signed position per instrument inside a subaccount, so the
+    leg identity is the subaccount plus the unified symbol; a direction flip
+    keeps the same id so owned protective legs stay attached to the position
+    they protect. The subaccount is read from ``info.subaccount_id``, which
+    the behavior injects from the portfolio row because the venue omits it
+    on the position row itself.
+    """
+    symbol = entry.get("symbol")
+    if not isinstance(symbol, str) or not symbol.strip():
+        return None
+    info = entry.get("info")
+    subaccount = info.get("subaccount_id") if isinstance(info, Mapping) else None
+    if subaccount is not None and str(subaccount).strip():
+        return f"{subaccount}:{symbol}"
+    return symbol
+
+
+def apply_derive_position_identity(position: Position, entry: Mapping[str, object]) -> Position:
+    """Return *position* with the Derive derived leg id when the venue omits one."""
+    position_id = position.position_id
+    if position_id is None:
+        position_id = derive_position_leg_id(entry)
+    if position_id == position.position_id:
+        return position
+    return replace(position, position_id=position_id)
+
+
 def _timestamp_ms_raw(value: object) -> int | None:
     """Return a CCXT millisecond timestamp as ``int``, or ``None``."""
     if value is None or value == "" or isinstance(value, bool):

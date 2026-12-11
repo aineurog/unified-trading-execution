@@ -900,3 +900,161 @@ def _bingx_basis(value: object) -> TrailingBasis | None:
     if not isinstance(value, str):
         return None
     return _BINGX_TYPE_BASES.get(value.strip().upper())
+
+
+# ---------------------------------------------------------------------------
+# Derive linear swap position protection (owned trigger legs)
+# ---------------------------------------------------------------------------
+#
+# Derive has no attached TP/SL and its trigger orders live in a separate
+# namespace (``get_trigger_orders`` / ``cancel_trigger_order``). Protection is
+# two owned reduce only trigger legs per position — a ``stoploss`` leg and a
+# ``takeprofit`` leg — each a limit order carrying ``trigger_price`` at mark,
+# owned through a deterministic ``ute<hash>`` client id so reads and clears
+# survive a restart without local state. The venue only supports the mark
+# trigger basis.
+
+_DERIVE_PROTECTION_ID_PATTERN = re.compile(
+    rf"^{_PROTECTION_ID_PREFIX}[0-9a-f]{{{_POSITION_HASH_CHARS}}}"
+    rf"[ts][0-9a-f]{{{_CONTENT_HASH_CHARS}}}$"
+)
+_DERIVE_BASIS_PRICE_TYPES: dict[TrailingBasis, str] = {
+    TrailingBasis.MARK: "mark",
+}
+_DERIVE_PRICE_TYPE_BASES: dict[str, TrailingBasis] = {
+    value: key for key, value in _DERIVE_BASIS_PRICE_TYPES.items()
+}
+_DERIVE_MASK_TAKE_PROFIT = "t"
+_DERIVE_MASK_STOP_LOSS = "s"
+_DERIVE_ID_MASK_INDEX = len(_PROTECTION_ID_PREFIX) + _POSITION_HASH_CHARS
+_DERIVE_TRIGGER_TYPES = frozenset({"stoploss", "takeprofit"})
+_DERIVE_TRIGGER_FOR_MASK = {
+    _DERIVE_MASK_TAKE_PROFIT: "takeprofit",
+    _DERIVE_MASK_STOP_LOSS: "stoploss",
+}
+
+
+def derive_protection_prefix(position_id: str) -> str:
+    """Return the client id prefix marking orders owned for one Derive position."""
+    return _protection_prefix(position_id)
+
+
+def derive_protection_client_order_ids(
+    position_id: str,
+    *,
+    take_profit_price: str | None = None,
+    stop_loss_price: str | None = None,
+    take_profit_type: str | None = None,
+    stop_loss_type: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Return the ``label`` ids for one position's two protective legs.
+
+    Each side gets a deterministic id carrying the position prefix, a side
+    mask, and a hash of that side's trigger content, so an unchanged request
+    stays idempotent and a reprice gets fresh ids.
+    """
+    prefix = _protection_prefix(position_id)
+    take_profit_id = stop_loss_id = None
+    if take_profit_price is not None:
+        content = f"tp={take_profit_price}|tpType={take_profit_type or ''}"
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        take_profit_id = f"{prefix}{_DERIVE_MASK_TAKE_PROFIT}{digest[:_CONTENT_HASH_CHARS]}"
+    if stop_loss_price is not None:
+        content = f"sl={stop_loss_price}|slType={stop_loss_type or ''}"
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        stop_loss_id = f"{prefix}{_DERIVE_MASK_STOP_LOSS}{digest[:_CONTENT_HASH_CHARS]}"
+    if take_profit_id is None and stop_loss_id is None:
+        raise ValueError("at least one protective side is required")
+    return take_profit_id, stop_loss_id
+
+
+def derive_trigger_price_type(basis: TrailingBasis | None) -> str | None:
+    """Return the venue ``trigger_price_type`` for a basis, or ``None`` for the default."""
+    if basis is None:
+        return None
+    price_type = _DERIVE_BASIS_PRICE_TYPES.get(basis)
+    if price_type is None:
+        raise PlatformError(f"Derive trigger basis {basis.value!r} is not supported")
+    return price_type
+
+
+def derive_is_protection_id(candidate: object) -> bool:
+    """Whether a client order id value belongs to the Derive protection scheme.
+
+    User client ids are UUIDs sent as 32 hex characters, which can never
+    match the ``ute<hash>`` shape, so the pattern alone is sufficient to
+    recognize a leg without knowing its position.
+    """
+    return (
+        isinstance(candidate, str)
+        and _DERIVE_PROTECTION_ID_PATTERN.fullmatch(candidate) is not None
+    )
+
+
+def is_derive_protection_entry(entry: Mapping[str, object], *, position_id: str) -> bool:
+    """Whether *entry* is one of the adapter's protective orders for *position_id*."""
+    candidate = entry_client_order_id(entry, exchange_id="derive")
+    return (
+        derive_is_protection_id(candidate)
+        and isinstance(candidate, str)
+        and candidate.startswith(derive_protection_prefix(position_id))
+    )
+
+
+def parse_derive_protection_entry(entry: Mapping[str, object]) -> ParsedProtection:
+    """Read one owned Derive protective trigger order.
+
+    The side mask inside the deterministic ``label`` id says whether the leg
+    is the take profit or the stop loss; ``info.trigger_type`` must agree and
+    ``info.trigger_price`` carries the trigger at mark. The venue has no
+    market on trigger order type, so the leg's limit price is the trigger
+    price itself.
+    """
+    info = entry.get("info")
+    if not isinstance(info, Mapping):
+        raise PlatformError("Derive protective order is missing its raw payload")
+
+    candidate = entry_client_order_id(entry, exchange_id="derive")
+    if not isinstance(candidate, str) or _DERIVE_PROTECTION_ID_PATTERN.fullmatch(candidate) is None:
+        raise PlatformError(f"Derive protective order has an unreadable client id: {candidate!r}")
+    mask = candidate[_DERIVE_ID_MASK_INDEX]
+    if mask not in (_DERIVE_MASK_TAKE_PROFIT, _DERIVE_MASK_STOP_LOSS):
+        raise PlatformError(f"Derive protective order has an unreadable side mask: {candidate!r}")
+
+    raw_type = info.get("trigger_type")
+    if not isinstance(raw_type, str) or raw_type.strip().lower() not in _DERIVE_TRIGGER_TYPES:
+        raise PlatformError(
+            f"Derive protective order has unsupported trigger type {raw_type!r}; "
+            "only stoploss and takeprofit legs are placed"
+        )
+    venue_type = raw_type.strip().lower()
+    if venue_type != _DERIVE_TRIGGER_FOR_MASK[mask]:
+        raise PlatformError(
+            f"Derive protective order side mask disagrees with trigger type {venue_type!r}"
+        )
+
+    raw_price = info.get("trigger_price")
+    if raw_price in (None, ""):
+        raise PlatformError("Derive protective order is missing its trigger price")
+    price = _positive_decimal(raw_price, "trigger price")
+    basis = _derive_basis(info.get("trigger_price_type"))
+    attachment = TpSlAttachment(trigger_price=price)
+    if mask == _DERIVE_MASK_TAKE_PROFIT:
+        return ParsedProtection(
+            take_profit=attachment,
+            stop_loss=None,
+            take_profit_basis=basis,
+            stop_loss_basis=None,
+        )
+    return ParsedProtection(
+        take_profit=None,
+        stop_loss=attachment,
+        take_profit_basis=None,
+        stop_loss_basis=basis,
+    )
+
+
+def _derive_basis(value: object) -> TrailingBasis | None:
+    if not isinstance(value, str):
+        return None
+    return _DERIVE_PRICE_TYPE_BASES.get(value.strip().lower())

@@ -375,6 +375,7 @@ class CcxtAdapter(Adapter):
         """
         client = self._require_client()
         self._behavior.validate_order(order)
+        await self._behavior.prepare_order(order)
         client_order_id = order.client_order_id
         if client_order_id is None:
             raise InvalidOrderError("Core must assign client_order_id before CCXT order placement")
@@ -1030,6 +1031,7 @@ class CcxtAdapter(Adapter):
             parameters["secret"] = self._config.api_secret
             if self._config.password:
                 parameters["password"] = self._config.password
+        self._behavior.client_parameters(parameters)
         return parameters
 
     def _require_client(self) -> Any:
