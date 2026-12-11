@@ -126,6 +126,7 @@ class FakeDeriveExchange:
         self.done: list[dict[str, Any]] = []
         self.trades: list[Mapping[str, Any]] = []
         self.positions: list[Mapping[str, Any]] = []
+        self.balance_response: Mapping[str, Any] | None = None
         self.history_lag = False
         self._sequence = 0
 
@@ -150,6 +151,8 @@ class FakeDeriveExchange:
 
     async def fetch_balance(self) -> Any:
         self.calls.append(("fetch_balance", None))
+        if self.balance_response is not None:
+            return self.balance_response
         return {"USDC": {"free": "1000", "used": "0", "total": "1000"}}
 
     async def fetch_positions(self, symbols: Any = None, params: Any = None) -> Any:
@@ -794,28 +797,72 @@ async def test_balance_stream_snapshot_normalizes_the_subaccount_row(
     factory: RecordingFactory,
 ) -> None:
     adapter, _ = await connected(factory)
+    # The venue reports margin requirements as negative contributions, and the
+    # parsed structure carries the pushed per currency total.
     payload = {
         "info": [
             {
                 "subaccount_id": SUBACCOUNT_ID,
-                "positions_initial_margin": "10",
-                "open_orders_margin": "5",
+                "positions_initial_margin": "-10",
+                "open_orders_margin": "-5",
                 "collaterals": [
                     {"asset_name": "USDC", "currency": "USDC", "amount": "1000"},
+                    {"currency": "DRV", "amount": "5"},
                 ],
             }
         ],
         "USDC": {"free": None, "used": None, "total": 995},
-        "free": {"USDC": None},
-        "used": {"USDC": None},
-        "total": {"USDC": 995},
+        "DRV": {"free": None, "used": None, "total": 5},
+        "free": {"USDC": None, "DRV": None},
+        "used": {"USDC": None, "DRV": None},
+        "total": {"USDC": 995, "DRV": 5},
     }
 
     normalized = adapter._behavior.normalize_balance_entry(payload)
 
-    assert normalized["free"] == {"USDC": "985"}
-    assert normalized["used"] == {"USDC": "15"}
-    assert normalized["total"] == {"USDC": "1000"}
+    assert normalized["free"] == {"USDC": "980", "DRV": "5"}
+    assert normalized["used"] == {"USDC": "15", "DRV": "0"}
+    assert normalized["total"] == {"USDC": "995", "DRV": "5"}
+
+
+async def test_balance_response_sums_a_wallet_wide_read_without_double_counting(
+    factory: RecordingFactory,
+) -> None:
+    adapter, _ = await connected(factory)
+    # A whole wallet read lists every subaccount; the aggregate totals in the
+    # parsed maps must not be applied to each row.
+    rows = [
+        {
+            "subaccount_id": 9001,
+            "positions_initial_margin": "-5",
+            "open_orders_margin": "-2.5",
+            "collaterals": [
+                {"currency": "USDC", "amount": "500"},
+                {"currency": "DRV", "amount": "2.5"},
+            ],
+        },
+        {
+            "subaccount_id": 9002,
+            "positions_initial_margin": "-5",
+            "open_orders_margin": "-2.5",
+            "collaterals": [
+                {"currency": "USDC", "amount": "500"},
+                {"currency": "DRV", "amount": "2.5"},
+            ],
+        },
+    ]
+    payload = {
+        "info": rows,
+        "free": {"USDC": None, "DRV": None},
+        "used": {"USDC": None, "DRV": None},
+        "total": {"USDC": 1000, "DRV": 5},
+    }
+
+    normalized = adapter._behavior.normalize_balance_response(payload)
+
+    assert normalized["free"] == {"USDC": "985.0", "DRV": "5.0"}
+    assert normalized["used"] == {"USDC": "15.0", "DRV": "0"}
+    assert normalized["total"] == {"USDC": "1000", "DRV": "5.0"}
 
 
 async def test_balance_stream_snapshot_without_collaterals_passes_through(
@@ -825,6 +872,46 @@ async def test_balance_stream_snapshot_without_collaterals_passes_through(
     payload = {"info": [{"subaccount_id": SUBACCOUNT_ID}], "total": {"USDC": 1}}
 
     assert adapter._behavior.normalize_balance_entry(payload) is payload
+
+
+async def test_fetch_balances_normalizes_a_non_usdc_collateral(
+    factory: RecordingFactory,
+) -> None:
+    adapter, fake = await connected(factory)
+    # CCXT leaves the non USDC free/used empty, which the shared parser rejects
+    # unless the response hook rebuilds them from the raw snapshot rows.
+    fake.balance_response = {
+        "info": [
+            {
+                "subaccount_id": SUBACCOUNT_ID,
+                "positions_initial_margin": "-10",
+                "open_orders_margin": "-5",
+                "collaterals": [
+                    {"currency": "USDC", "amount": "1000"},
+                    {"currency": "DRV", "amount": "5"},
+                ],
+            }
+        ],
+        "USDC": {"free": 985.0, "used": 15.0, "total": 1000.0},
+        "DRV": {"free": None, "used": None, "total": 5.0},
+        "free": {"USDC": 985.0, "DRV": None},
+        "used": {"USDC": 15.0, "DRV": None},
+        "total": {"USDC": 1000.0, "DRV": 5.0},
+    }
+
+    balances = await adapter.fetch_balances()
+
+    assert set(balances) == {"USDC", "DRV"}
+    assert (balances["USDC"].free, balances["USDC"].used, balances["USDC"].total) == (
+        Decimal("985"),
+        Decimal("15"),
+        Decimal("1000"),
+    )
+    assert (balances["DRV"].free, balances["DRV"].used, balances["DRV"].total) == (
+        Decimal("5"),
+        Decimal("0"),
+        Decimal("5"),
+    )
 
 
 # ---------------------------------------------------------------------------

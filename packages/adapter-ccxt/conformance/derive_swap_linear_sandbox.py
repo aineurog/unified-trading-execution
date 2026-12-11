@@ -508,7 +508,11 @@ async def _read_account(adapter: CcxtAdapter, report: Report) -> None:
     except Exception as exc:
         report.check("balances", False, _error(exc))
     else:
-        report.info("balances", f"currencies={len(balances)} keys={sorted(balances)}")
+        detail = ", ".join(
+            f"{currency} free={balance.free} used={balance.used} total={balance.total}"
+            for currency, balance in sorted(balances.items())
+        )
+        report.info("balances", f"currencies={len(balances)}; {detail}")
     try:
         positions = await adapter.fetch_positions()
     except Exception as exc:
@@ -778,11 +782,13 @@ async def _stream_pass(
     # Derive pushes a balances row on every balance mutation, so a
     # BalanceUpdateEvent is expected after the round trip above.
     balance_seen = await _wait_for(lambda: bool(collector.balances), timeout=20)
-    report.check(
-        "stream.balance",
-        balance_seen,
-        f"events={len(collector.balances)}",
-    )
+    balance = collector.balances[-1].balance if collector.balances else None
+    detail = f"events={len(collector.balances)}"
+    if balance is not None:
+        detail += (
+            f"; {balance.currency} free={balance.free} used={balance.used} total={balance.total}"
+        )
+    report.check("stream.balance", balance_seen, detail)
     report.check("stream.still_connected", adapter.streams_connected, "supervisor running")
 
 
