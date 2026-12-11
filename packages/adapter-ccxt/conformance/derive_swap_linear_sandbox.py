@@ -779,16 +779,17 @@ async def _stream_pass(
         f"platform_fill_id={close_fill_ids[0] if close_fill_ids else None}",
     )
 
-    # Derive pushes a balances row on every balance mutation, so a
-    # BalanceUpdateEvent is expected after the round trip above.
-    balance_seen = await _wait_for(lambda: bool(collector.balances), timeout=20)
-    balance = collector.balances[-1].balance if collector.balances else None
-    detail = f"events={len(collector.balances)}"
-    if balance is not None:
-        detail += (
-            f"; {balance.currency} free={balance.free} used={balance.used} total={balance.total}"
-        )
-    report.check("stream.balance", balance_seen, detail)
+    # The balance channel is pool scoped and carries totals only, so it is not
+    # subscribed; the REST balance read that follows stays authoritative.
+    report.skip(
+        "stream.balance",
+        "not subscribed: subaccount scoped and totals only, REST stays authoritative",
+    )
+    report.check(
+        "stream.balance_absent",
+        not collector.balances,
+        f"balance_events={len(collector.balances)}",
+    )
     report.check("stream.still_connected", adapter.streams_connected, "supervisor running")
 
 

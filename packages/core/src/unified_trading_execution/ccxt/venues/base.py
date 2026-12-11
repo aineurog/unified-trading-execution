@@ -218,6 +218,16 @@ class VenueBehavior:
         """
         return None
 
+    def supports_balance_stream(self) -> bool:
+        """Whether the private balance channel can feed the unified model.
+
+        The default is True. A venue whose balance channel is scoped to one
+        subaccount or carries totals without the margin in use overrides this
+        to False; the channel is then not subscribed and REST
+        ``fetch_balances`` stays authoritative.
+        """
+        return True
+
     def position_protection_capability(
         self, instrument: Instrument
     ) -> PositionProtectionCapability:

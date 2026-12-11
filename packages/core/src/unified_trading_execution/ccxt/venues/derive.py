@@ -14,7 +14,9 @@ covers an instrument's risk universe for order operations and fans account
 wide reads (positions, orders, history, trades) out over every discovered
 subaccount. ``options['subaccount_id']`` remains the single subaccount
 override, and the private watch channels — which are subaccount scoped —
-follow it.
+follow it. The balance channel is the exception: it covers one subaccount and
+carries totals without the margin in use, so it is not subscribed and REST
+``fetch_balances`` stays authoritative.
 
 Position protection is two owned reduce only trigger legs per position
 (``stoploss``/``takeprofit`` at mark) placed as limit orders whose limit
@@ -238,6 +240,18 @@ class DeriveLinearSwapBehavior(VenueBehavior):
         primary = max(subaccounts, key=lambda row: row.collateral)
         options["subaccount_id"] = primary.subaccount_id
 
+    def supports_balance_stream(self) -> bool:
+        """Report that the balance channel cannot feed the unified model.
+
+        The ``<subaccount>.balances`` topic is scoped to one subaccount while
+        the unified account is spread over many, and a row carries only
+        ``new_balance``/``previous_balance`` with no margin in use, so CCXT
+        leaves ``free`` and ``used`` empty on every push. There is also no
+        snapshot: rows arrive only on mutations. The channel is therefore not
+        subscribed and REST ``fetch_balances`` stays authoritative.
+        """
+        return False
+
     async def prepare_order(self, order: UnifiedOrder) -> None:
         """Resolve the order's subaccount and market bound before the build.
 
@@ -400,52 +414,39 @@ class DeriveLinearSwapBehavior(VenueBehavior):
         """Return *position* with the Derive derived leg id when the venue omits one."""
         return apply_derive_position_identity(position, entry)
 
-    def normalize_balance_entry(self, entry: Mapping[str, object]) -> Mapping[str, object]:
-        """Rebuild the unified balance maps from the subaccount snapshot.
+    def normalize_balance_response(self, response: Mapping[str, object]) -> Mapping[str, object]:
+        """Rebuild the unified balance maps from the raw subaccount rows.
 
-        Both the REST ``fetch_balance`` response and every ``<sub>.balances``
-        push resolve to a structure whose per currency ``free``/``used`` are
-        empty, so the split comes from the raw subaccount rows instead. The
-        venue reports margin requirements as negative contributions, so the
-        locked amount is their absolute value; it stays from the REST snapshot
-        until the next one, which is the venue's own model. The structure's
-        per currency total is authoritative when present, so a pushed
-        ``new_balance`` is reported rather than the snapshot echo.
+        CCXT's own parse leaves a collateral that is not USDC without
+        ``free``/``used`` and reads the margin fields as positive, though the
+        venue reports them as negative contributions. The raw ``collaterals``
+        amounts and the absolute margin requirements are summed per currency
+        instead. A wallet wide read lists every subaccount, so each row adds
+        its own amounts. The balance stream is not subscribed, so this REST
+        response is the only balance source.
         """
-        info = entry.get("info")
+        info = response.get("info")
         rows = info if isinstance(info, list) else [info]
-        snapshots = [
-            row
-            for row in rows
-            if isinstance(row, Mapping) and isinstance(row.get("collaterals"), list)
-        ]
-        # A single snapshot (REST scoped to one subaccount, or the watched
-        # subaccount a stream row belongs to) carries that subaccount's
-        # authoritative totals in the parsed maps. A wallet wide REST read has
-        # several rows, so each row's collateral amounts are summed instead.
-        reported_total = _reported_totals(entry) if len(snapshots) == 1 else {}
         free: dict[str, object] = {}
         used: dict[str, object] = {}
         total: dict[str, object] = {}
-        for row in snapshots:
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            collaterals = row.get("collaterals")
+            if not isinstance(collaterals, list):
+                continue
             margin_used = abs(
                 _decimal_or_none(row.get("positions_initial_margin"))
                 + _decimal_or_none(row.get("open_orders_margin"))
             )
-            collaterals = row.get("collaterals")
-            if not isinstance(collaterals, list):
-                continue
             for collateral in collaterals:
                 if not isinstance(collateral, Mapping):
                     continue
                 currency = collateral.get("currency") or collateral.get("asset_name")
                 if not isinstance(currency, str) or not currency:
                     continue
-                amount = reported_total.get(currency)
-                if amount is None:
-                    amount = _decimal_or_none(
-                        collateral.get("amount") or collateral.get("mark_value")
-                    )
+                amount = _decimal_or_none(collateral.get("amount") or collateral.get("mark_value"))
                 locked = margin_used if currency == "USDC" else Decimal("0")
                 locked = min(locked, amount)
                 key = currency
@@ -453,27 +454,12 @@ class DeriveLinearSwapBehavior(VenueBehavior):
                 used[key] = str(_decimal_or_none(used.get(key)) + locked)
                 total[key] = str(_decimal_or_none(total.get(key)) + amount)
         if not total:
-            return entry
-        for currency, amount in reported_total.items():
-            if currency in total:
-                continue
-            free[currency] = str(amount)
-            used[currency] = str(Decimal("0"))
-            total[currency] = str(amount)
-        normalized = dict(entry)
+            return response
+        normalized = dict(response)
         normalized["free"] = free
         normalized["used"] = used
         normalized["total"] = total
         return normalized
-
-    def normalize_balance_response(self, response: Mapping[str, object]) -> Mapping[str, object]:
-        """Normalize a REST ``fetch_balance`` response like a stream snapshot.
-
-        CCXT's own parse leaves a non USDC collateral without ``free``/``used``
-        and reports the USDC split from the same negative margin rows, so the
-        response is rebuilt through the shared snapshot normalizer.
-        """
-        return self.normalize_balance_entry(response)
 
     # ------------------------------------------------------------------
     # Order operations
@@ -1412,30 +1398,3 @@ def _decimal_or_none(value: object) -> Decimal:
         return as_decimal(value, field="collateral")
     except ValueError:
         return Decimal("0")
-
-
-def _decimal_or_absent(value: object) -> Decimal | None:
-    if value is None or value == "":
-        return None
-    try:
-        return as_decimal(value, field="balance")
-    except ValueError:
-        return None
-
-
-def _reported_totals(entry: Mapping[str, object]) -> dict[str, Decimal]:
-    """Return the per currency totals the parsed structure already carries."""
-    totals: dict[str, Decimal] = {}
-    aggregate = entry.get("total")
-    if isinstance(aggregate, Mapping):
-        for currency, value in aggregate.items():
-            amount = _decimal_or_absent(value)
-            if isinstance(currency, str) and amount is not None:
-                totals[currency] = amount
-    for currency, account in entry.items():
-        if currency in totals or not isinstance(account, Mapping):
-            continue
-        amount = _decimal_or_absent(account.get("total"))
-        if amount is not None:
-            totals[currency] = amount
-    return totals

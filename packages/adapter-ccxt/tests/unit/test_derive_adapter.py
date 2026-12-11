@@ -155,6 +155,18 @@ class FakeDeriveExchange:
             return self.balance_response
         return {"USDC": {"free": "1000", "used": "0", "total": "1000"}}
 
+    async def watch_orders(self) -> Any:
+        raise AssertionError("the unit fake does not run stream watches")
+
+    async def watch_my_trades(self) -> Any:
+        raise AssertionError("the unit fake does not run stream watches")
+
+    async def watch_balance(self) -> Any:
+        raise AssertionError("the unit fake does not run stream watches")
+
+    async def watch_positions(self) -> Any:
+        raise AssertionError("the unit fake does not run stream watches")
+
     async def fetch_positions(self, symbols: Any = None, params: Any = None) -> Any:
         self.calls.append(("fetch_positions", params))
         return [dict(position) for position in self.positions]
@@ -789,48 +801,24 @@ async def test_missing_position_raises_not_found(factory: RecordingFactory) -> N
 
 
 # ---------------------------------------------------------------------------
-# Balance stream normalization
+# Balance normalization (REST authoritative)
 # ---------------------------------------------------------------------------
 
 
-async def test_balance_stream_snapshot_normalizes_the_subaccount_row(
-    factory: RecordingFactory,
-) -> None:
-    adapter, _ = await connected(factory)
-    # The venue reports margin requirements as negative contributions, and the
-    # parsed structure carries the pushed per currency total.
-    payload = {
-        "info": [
-            {
-                "subaccount_id": SUBACCOUNT_ID,
-                "positions_initial_margin": "-10",
-                "open_orders_margin": "-5",
-                "collaterals": [
-                    {"asset_name": "USDC", "currency": "USDC", "amount": "1000"},
-                    {"currency": "DRV", "amount": "5"},
-                ],
-            }
-        ],
-        "USDC": {"free": None, "used": None, "total": 995},
-        "DRV": {"free": None, "used": None, "total": 5},
-        "free": {"USDC": None, "DRV": None},
-        "used": {"USDC": None, "DRV": None},
-        "total": {"USDC": 995, "DRV": 5},
-    }
+async def test_balance_channel_is_not_subscribed(factory: RecordingFactory) -> None:
+    adapter, fake = await connected(factory)
 
-    normalized = adapter._behavior.normalize_balance_entry(payload)
-
-    assert normalized["free"] == {"USDC": "980", "DRV": "5"}
-    assert normalized["used"] == {"USDC": "15", "DRV": "0"}
-    assert normalized["total"] == {"USDC": "995", "DRV": "5"}
+    assert adapter._behavior.supports_balance_stream() is False
+    names = [channel.name for channel in adapter._stream_channels(fake)]
+    assert names == ["orders", "fills", "positions"]
 
 
 async def test_balance_response_sums_a_wallet_wide_read_without_double_counting(
     factory: RecordingFactory,
 ) -> None:
     adapter, _ = await connected(factory)
-    # A whole wallet read lists every subaccount; the aggregate totals in the
-    # parsed maps must not be applied to each row.
+    # A whole wallet read lists every subaccount; each row adds its own
+    # amounts and the aggregate map is not applied per row.
     rows = [
         {
             "subaccount_id": 9001,
@@ -865,13 +853,13 @@ async def test_balance_response_sums_a_wallet_wide_read_without_double_counting(
     assert normalized["total"] == {"USDC": "1000", "DRV": "5.0"}
 
 
-async def test_balance_stream_snapshot_without_collaterals_passes_through(
+async def test_balance_response_without_collaterals_passes_through(
     factory: RecordingFactory,
 ) -> None:
     adapter, _ = await connected(factory)
     payload = {"info": [{"subaccount_id": SUBACCOUNT_ID}], "total": {"USDC": 1}}
 
-    assert adapter._behavior.normalize_balance_entry(payload) is payload
+    assert adapter._behavior.normalize_balance_response(payload) is payload
 
 
 async def test_fetch_balances_normalizes_a_non_usdc_collateral(

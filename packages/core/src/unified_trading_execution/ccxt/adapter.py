@@ -766,8 +766,8 @@ class CcxtAdapter(Adapter):
 
         Orders and fills are the minimum: without both there is no stream
         capability to claim. Balance and position watches are added when the
-        class exposes them, and positions only for a market family with
-        position legs.
+        class exposes them and the behavior reports them usable, and positions
+        only for a market family with position legs.
         """
         if not callable(getattr(client, "watch_orders", None)) or not callable(
             getattr(client, "watch_my_trades", None)
@@ -779,7 +779,9 @@ class CcxtAdapter(Adapter):
         # the BingX demo where ``watch_balance`` only delivers when it is the
         # first subscriber.
         channels: list[StreamChannel] = []
-        if callable(getattr(client, "watch_balance", None)):
+        if self._behavior.supports_balance_stream() and callable(
+            getattr(client, "watch_balance", None)
+        ):
             channels.append(
                 StreamChannel(
                     "balance",
