@@ -171,6 +171,16 @@ class VenueBehavior:
         """Refuse an order this account type cannot express, before any call."""
         return None
 
+    async def prepare_order(self, order: UnifiedOrder) -> None:
+        """Run venue setup that must finish before the order request is built.
+
+        The default does nothing. A venue whose order needs a live reference —
+        for example a worst price bound a market order must sign — overrides
+        this hook. It runs inside ``place_order`` after validation and before
+        the request build, so it may await venue calls.
+        """
+        return None
+
     def apply_environment(self, client: Any) -> None:
         """Select a non live environment before any authenticated request."""
         environment = self._adapter._config.environment
@@ -187,6 +197,15 @@ class VenueBehavior:
             client.set_sandbox_mode(True)
         else:
             client.enable_demo_trading(True)
+
+    def client_parameters(self, parameters: dict[str, Any]) -> None:
+        """Reshape the kwargs passed to the ccxt exchange factory.
+
+        The default forwards ``apiKey``/``secret`` untouched. A venue whose
+        credentials are not an API key pair — for example an Ethereum
+        keypair — overrides this hook to rename or derive them.
+        """
+        return None
 
     async def prepare_streams(self, client: Any) -> None:
         """Run venue setup that must finish before stream channels subscribe.
