@@ -41,8 +41,8 @@ Deribit specifics this pass is shaped around:
   deterministic ``ute<hash>`` labels placed through the
   ``stopLossPrice``/``takeProfitPrice`` params;
 * there is no position stream, so positions stay REST authoritative,
-  while the order, trade, and account wide balance channels carry real
-  updates.
+  while the order and trade channels and the balance watch for the
+  configured currencies carry real updates.
 
 Read only by default. Pass ``--execute`` to place and cancel orders; add
 ``--market-order`` to place a small market order so a fill can be joined.
@@ -766,8 +766,9 @@ async def _stream_pass(
         f"platform_fill_id={close_fill_ids[0] if close_fill_ids else None}",
     )
 
-    # The balance channel pushes the full account summary on every mutation,
-    # so the order and fill activity above must have produced events.
+    # The balance watch covers the configured currencies (BTC, ETH, SOL, and
+    # USDC by default) and pushes accumulated changes as they occur; the
+    # order activity above changes the USDC portfolio, so an event arrives.
     seen_balance = await _wait_for(lambda: bool(collector.balances), timeout=20)
     report.check(
         "stream.balance",
@@ -1426,7 +1427,7 @@ async def _trigger_fire_pass(
         limit_price = Decimal(
             adapter._format_price(client, order_symbol, trigger_price * (Decimal("1") - offset))
         )
-        # Bracket the upside through an owned take-profit leg so a move in
+        # Bracket the upside through an owned take profit leg so a move in
         # either direction closes the position; the survivor is cancelled
         # once one side fires.
         take_profit_price = Decimal(
@@ -1511,7 +1512,7 @@ async def _trigger_fire_pass(
             return
 
         if outcome == "take":
-            # The take-profit leg fired first; the submitted stop trigger is
+            # The take profit leg fired first; the submitted stop trigger is
             # the survivor and must be cancelled.
             try:
                 await adapter.cancel_order(trigger_id or "")
@@ -1648,7 +1649,7 @@ async def _restart_backfill_pass(
 
     Phase one opens a long and rests a reduce only sell stop limit just
     below the market, then disconnects before the venue is expected to
-    resolve it. Phase two connects a brand-new adapter with no order refs,
+    resolve it. Phase two connects a brand new adapter with no order refs,
     hints, or open orders and polls ``fetch_fills`` until the fired leg's
     execution joins back to the trigger's client id through the venue
     order id map rebuilt from order history's ``label`` echo.
@@ -1843,7 +1844,7 @@ async def _restart_backfill_pass(
                 last_keys = list(fills.keys())
                 matched_trigger = fills.get(trigger_id or "", [])
                 if not matched_trigger:
-                    # The take-profit bracket may have fired instead; its
+                    # The take profit bracket may have fired instead; its
                     # fill joins under the ``ute<hash>`` protection id.
                     matched_trigger = [
                         fill

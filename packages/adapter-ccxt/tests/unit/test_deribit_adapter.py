@@ -8,7 +8,7 @@ with ``info.order_type``/``info.trigger_price`` authoritative, positions
 report no id or open time and carry ``direction``/``size_currency``/``delta``
 in ``info``, protection is owned reduce only ``stop_market``/``take_market``
 legs carrying deterministic ``ute<hash>`` labels, and balances arrive as
-per-currency account summaries.
+per currency account summaries.
 """
 
 from __future__ import annotations
@@ -61,7 +61,7 @@ NOW = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
 OPENED_MS = 1_796_500_000_000
 INSTRUMENT_NAME = "BTC_USDC-PERPETUAL"
 SYMBOL = "BTC/USDC:USDC"
-# The synthesized leg id is ``<symbol>:<side>`` — one-way mode keeps one row
+# The synthesized leg id is ``<symbol>:<side>`` — one way mode keeps one row
 # per instrument and a direction flip yields a new identity.
 POSITION_ID = f"{SYMBOL}:long"
 
@@ -153,6 +153,9 @@ class FakeDeribitExchange:
         self.sandbox: list[bool] = []
         self.live: dict[str, dict[str, Any]] = {}
         self.done: list[dict[str, Any]] = []
+        self.trigger_history: list[dict[str, Any]] = []
+        self.hidden: set[str] = set()
+        self.hide_cancelled_triggers = False
         self.trades: list[Mapping[str, Any]] = []
         self.positions: list[Mapping[str, Any]] = []
         self._sequence = 0
@@ -285,6 +288,8 @@ class FakeDeribitExchange:
 
     async def fetch_order(self, order_id: Any, symbol: Any = None, params: Any = None) -> Any:
         self.calls.append(("fetch_order", (order_id, symbol)))
+        if order_id in self.hidden:
+            raise ccxt_errors.OrderNotFound(str(order_id))
         for entry in (*self.live.values(), *self.done):
             if entry.get("id") == order_id:
                 return public(entry)
@@ -314,12 +319,37 @@ class FakeDeribitExchange:
         if entry is None:
             raise ccxt_errors.OrderNotFound(str(order_id))
         info = dict(entry["info"])
+        was_trigger = info.get("order_type") in _TRIGGER_TYPES or (
+            info.get("order_state") == "untriggered"
+        )
+        created = info.get("creation_timestamp")
         info["order_state"] = "cancelled"
         info["cancel_reason"] = "user_request"
         entry["info"] = info
         entry["status"] = "canceled"
         self.done.append(entry)
+        if was_trigger:
+            timestamp = int(datetime.now(UTC).timestamp() * 1000)
+            self.trigger_history.append(
+                {
+                    "trigger_order_id": order_id,
+                    "order_state": "cancelled",
+                    "timestamp": timestamp,
+                    "last_update_timestamp": created or timestamp,
+                }
+            )
+            if self.hide_cancelled_triggers:
+                self.hidden.add(order_id)
         return {"order_id": order_id}
+
+    async def watch_balance(self) -> Any:
+        return {}
+
+    async def watch_orders(self) -> Any:
+        return []
+
+    async def watch_my_trades(self) -> Any:
+        return []
 
     async def private_get_get_open_orders_by_currency(self, params: Any = None) -> Any:
         self.calls.append(("private_get_get_open_orders_by_currency", params))
@@ -327,13 +357,17 @@ class FakeDeribitExchange:
 
     async def private_get_get_order_history_by_currency(self, params: Any = None) -> Any:
         self.calls.append(("private_get_get_order_history_by_currency", params))
-        rows = [entry["info"] for entry in self.done]
+        rows = [entry["info"] for entry in self.done if entry.get("id") not in self.hidden]
         return {"jsonrpc": "2.0", "result": rows}
 
     async def private_get_get_order_history_by_instrument(self, params: Any = None) -> Any:
         self.calls.append(("private_get_get_order_history_by_instrument", params))
-        rows = [entry["info"] for entry in self.done]
+        rows = [entry["info"] for entry in self.done if entry.get("id") not in self.hidden]
         return {"jsonrpc": "2.0", "result": rows}
+
+    async def private_get_get_trigger_order_history(self, params: Any = None) -> Any:
+        self.calls.append(("private_get_get_trigger_order_history", params))
+        return {"jsonrpc": "2.0", "result": {"entries": list(self.trigger_history)}}
 
     async def private_get_get_order_state(self, params: Any = None) -> Any:
         self.calls.append(("private_get_get_order_state", params))
@@ -585,6 +619,39 @@ async def test_cancel_order_reads_back_through_fetch_order(factory: RecordingFac
     assert ("cancel_order", (placed.platform_order_id, SYMBOL, {})) in exchange.calls
 
 
+async def test_cancel_trigger_resolves_through_trigger_history(
+    factory: RecordingFactory,
+) -> None:
+    adapter, exchange = await connected(factory)
+    exchange.hide_cancelled_triggers = True
+    placed = await adapter.place_order(make_order(OrderType.STOP))
+    assert placed.platform_order_id is not None
+
+    cancelled = await adapter.cancel_order(CLIENT_ORDER_ID)
+
+    assert cancelled.status is OrderStatus.CANCELLED
+    assert cancelled.platform_order_id == placed.platform_order_id
+    assert ("cancel_order", (placed.platform_order_id, SYMBOL, {})) in exchange.calls
+    assert any(name == "private_get_get_trigger_order_history" for name, _ in exchange.calls)
+
+
+async def test_repeat_cancel_of_cancelled_trigger_is_idempotent(
+    factory: RecordingFactory,
+) -> None:
+    adapter, exchange = await connected(factory)
+    exchange.hide_cancelled_triggers = True
+    placed = await adapter.place_order(make_order(OrderType.STOP))
+    assert placed.platform_order_id is not None
+
+    first = await adapter.cancel_order(CLIENT_ORDER_ID)
+    second = await adapter.cancel_order(CLIENT_ORDER_ID)
+
+    assert first.status is OrderStatus.CANCELLED
+    assert second.status is OrderStatus.CANCELLED
+    venue_cancels = [arguments for name, arguments in exchange.calls if name == "cancel_order"]
+    assert venue_cancels == [(placed.platform_order_id, SYMBOL, {})]
+
+
 async def test_get_order_by_client_id_scans_open_then_history(
     factory: RecordingFactory,
 ) -> None:
@@ -705,15 +772,75 @@ async def test_fetch_balance_rebuilds_margin_basis_maps(factory: RecordingFactor
     assert Decimal(str(usdc.total)) == Decimal("1000")
 
 
+async def test_balance_stream_entry_emits_only_the_pushed_currency(
+    factory: RecordingFactory,
+) -> None:
+    adapter, _ = await connected(factory)
+    entry = {
+        "free": {"USDC": 1000.0},
+        "used": {"USDC": 0.0},
+        "total": {"USDC": 1000.0},
+        "info": {
+            "currency": "USDC",
+            "available_funds": "900",
+            "initial_margin": "20",
+            "open_orders_margin": "5",
+            "locked_balance": "5",
+        },
+    }
+
+    normalized = adapter._behavior.normalize_balance_entry(entry)
+
+    assert normalized == {
+        "free": {"USDC": "900"},
+        "used": {"USDC": "30"},
+        "total": {"USDC": "930"},
+    }
+
+
+async def test_balance_stream_entry_without_currency_is_empty(
+    factory: RecordingFactory,
+) -> None:
+    adapter, _ = await connected(factory)
+
+    normalized = adapter._behavior.normalize_balance_entry(
+        {"info": {"currency": "", "available_funds": "900"}}
+    )
+
+    assert normalized == {"free": {}, "used": {}, "total": {}}
+
+
+async def test_stream_channels_omit_positions(factory: RecordingFactory) -> None:
+    adapter, exchange = await connected(factory)
+
+    assert adapter._behavior.supports_position_stream() is False
+    names = [channel.name for channel in adapter._stream_channels(exchange)]
+    assert names == ["balance", "orders", "fills"]
+
+
+async def test_prepare_markets_clears_only_swap_expiry(
+    factory: RecordingFactory,
+) -> None:
+    adapter, exchange = await connected(factory)
+    exchange.markets[SYMBOL]["expiry"] = 253402300799000
+    exchange.markets["BTC_USDC-20261231"] = {
+        "type": "future",
+        "expiry": 1798675200000,
+    }
+
+    adapter._behavior.prepare_markets(exchange)
+
+    assert exchange.markets[SYMBOL]["expiry"] is None
+    assert exchange.markets["BTC_USDC-20261231"]["expiry"] == 1798675200000
+
+
 async def test_short_position_with_signed_size_currency_is_kept(
     factory: RecordingFactory,
 ) -> None:
-    """A sell-direction row reports ``size_currency`` signed; the magnitude
-    must still produce a leg or every short position reads as flat."""
+    """A row with direction sell reports ``size_currency`` signed; the
+    magnitude must still produce a leg or every short position reads as flat."""
     adapter, exchange = await connected(factory)
-    exchange.positions = [
-        make_position(direction="sell", size_currency=-0.5, delta=-0.5)
-    ]
+    exchange.positions = [make_position(direction="sell", size_currency=-0.5, delta=-0.5)]
 
     positions = await adapter.fetch_positions()
 

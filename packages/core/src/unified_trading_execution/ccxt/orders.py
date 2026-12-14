@@ -204,7 +204,7 @@ _DERIVE_STATUS: dict[str, OrderStatus] = {
 _DERIBIT_STATUS: dict[str, OrderStatus] = {
     "open": OrderStatus.OPEN,
     "untriggered": OrderStatus.OPEN,
-    # ``triggered`` is the in-place fire transition: the trigger condition
+    # ``triggered`` is the in place fire transition: the trigger condition
     # hit and the order is now a live working order, so it reports OPEN
     # until its own lifecycle reaches a terminal state.
     "triggered": OrderStatus.OPEN,

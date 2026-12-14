@@ -5,8 +5,9 @@ Deribit keeps regular and trigger orders in a single order space —
 ``trailing_stop`` rest alongside plain orders with
 ``order_state="untriggered"`` — and reports no position id or open
 timestamp, so the position leg id is synthesized from the unified symbol
-(one-way mode keeps exactly one signed position per instrument and a
-direction flip keeps the id so owned protective legs stay attached). The
+(one way mode keeps exactly one signed position per instrument and a
+direction flip yields a new leg id, detaching the protective legs placed
+for the old side). The
 client order id travels in the venue ``label`` field (up to 64 characters)
 and the unified ``clientOrderId`` field is always ``None``, so every read
 path resolves the id through ``info.label``. Position rows report ``size``
@@ -88,12 +89,12 @@ _CLOSED_LOOKUP_MARGIN_MS = 3_600_000
 _FILL_PAGE_LIMIT = 1000
 _HISTORY_ROW_LIMIT = 1000
 # ``get_order_state`` can lag a cancel by a moment on the testnet, so the
-# cancel read-back retries briefly before falling back to the listings.
+# cancel read back retries briefly before falling back to the listings.
 _CANCEL_READBACK_ATTEMPTS = 3
 _CANCEL_READBACK_DELAY_S = 0.5
 
 # ``info.order_type`` values that make an entry a trigger or typed
-# stop/take-profit order rather than a plain limit or market order. The
+# stop or take profit order rather than a plain limit or market order. The
 # unified parse collapses every one of these to ``market`` or ``limit`` and
 # drops the trigger fields, so the raw field is authoritative.
 _TRIGGER_INFO_TYPES = frozenset(
@@ -116,7 +117,7 @@ def _ms_datetime(value: object) -> datetime | None:
 
 
 class DeribitLinearSwapBehavior(VenueBehavior):
-    """Deribit USDC-margined perpetual swaps on the venue testnet."""
+    """Deribit USDC margined perpetual swaps on the venue testnet."""
 
     def to_venue_client_order_id(self, client_order_id: str) -> str:
         return to_deribit_client_order_id(client_order_id)
@@ -260,7 +261,7 @@ class DeribitLinearSwapBehavior(VenueBehavior):
         return isinstance(raw_type, str) and raw_type in _TRIGGER_INFO_TYPES
 
     def entry_is_trigger(self, entry: Mapping[str, object]) -> bool:
-        """Whether an entry is a trigger or typed stop/take-profit order."""
+        """Whether an entry is a trigger or typed stop or take profit order."""
         return self.entry_is_trigger_static(entry)
 
     def apply_position_identity(self, position: Position, entry: Mapping[str, object]) -> Position:
@@ -268,7 +269,7 @@ class DeribitLinearSwapBehavior(VenueBehavior):
 
         Deribit reports ``id=None`` and ``timestamp=None`` on every position
         row, so no venue identifier or open time exists to qualify a leg.
-        One-way mode keeps exactly one signed position per instrument, so
+        One way mode keeps exactly one signed position per instrument, so
         the leg identity is the unified symbol scoped by direction: a
         direction flip yields a new id, which detaches the protection legs
         placed for the old side instead of leaving them attached to the
@@ -377,9 +378,9 @@ class DeribitLinearSwapBehavior(VenueBehavior):
         """Normalize one streamed ``user.portfolio`` push into balance maps.
 
         Each push carries the raw summary row of the currency that changed in
-        ``info`` plus the accumulated per-currency accounts. Only the pushed
+        ``info`` plus the accumulated per currency accounts. Only the pushed
         currency is emitted — the snapshot is partial by design and the other
-        currencies are not re-reported. The same margin-basis math as the
+        currencies are not re-reported. The same margin basis math as the
         REST normalization applies.
         """
         info = entry.get("info")
@@ -408,14 +409,32 @@ class DeribitLinearSwapBehavior(VenueBehavior):
     async def cancel_order(self, client: Any, client_order_id: str) -> OrderResult:
         adapter = self._adapter
         venue_id = to_deribit_client_order_id(client_order_id)
+        hint = adapter._order_hints.get(client_order_id)
+        platform_id = adapter._order_refs.get(client_order_id)
         entry = await self._find_entry(
             client,
             client_order_id,
             venue_id,
-            hint=adapter._order_hints.get(client_order_id),
+            hint=hint,
         )
         if entry is None:
+            if hint is not None and hint.trigger and platform_id:
+                # A cancelled untriggered trigger is absent from both
+                # listings; the trigger order log still resolves it, so a
+                # repeated cancel returns the terminal state.
+                resolved = await self._find_trigger_history_order(
+                    client, client_order_id, platform_id
+                )
+                if resolved is not None:
+                    return resolved
             raise OrderNotFoundError(client_order_id)
+        current = self.parse_order_result(
+            entry,
+            client_order_id=client_order_id,
+            fallback_time=datetime.now(UTC),
+        )
+        if current.status is OrderStatus.CANCELLED:
+            return current
         symbol = entry.get("symbol")
         order_id = entry.get("id")
         if not isinstance(symbol, str) or not symbol.strip():
@@ -428,7 +447,7 @@ class DeribitLinearSwapBehavior(VenueBehavior):
             lambda: client.cancel_order(order_id, symbol, {}),
         )
         # Cancelled orders stay visible in the order state endpoint, so the
-        # client id refs are kept. The read-back retries briefly because the
+        # client id refs are kept. The read back retries briefly because the
         # state endpoint can lag a cancel by a moment.
         result = None
         for attempt in range(_CANCEL_READBACK_ATTEMPTS):
@@ -444,7 +463,6 @@ class DeribitLinearSwapBehavior(VenueBehavior):
             if result is not None:
                 break
         if result is None:
-            hint = adapter._order_hints.get(client_order_id)
             entry = await self._find_entry(client, client_order_id, venue_id, hint=hint)
             if entry is not None:
                 result = self.parse_order_result(
@@ -605,7 +623,7 @@ class DeribitLinearSwapBehavior(VenueBehavior):
         adapter = self._adapter
         client = adapter._require_client()
         if since is not None and since.tzinfo is None:
-            raise ValueError("since must be timezone-aware (UTC)")
+            raise ValueError("since must be timezone aware (UTC)")
         since_ms = (
             None
             if since is None
@@ -671,7 +689,7 @@ class DeribitLinearSwapBehavior(VenueBehavior):
 
     @staticmethod
     def _response_rows(response: object, operation: str) -> list[Mapping[str, object]]:
-        """Unwrap a raw implicit-endpoint payload into its row list."""
+        """Unwrap a raw implicit endpoint payload into its row list."""
         data = response.get("result") if isinstance(response, Mapping) else response
         if isinstance(data, Mapping):
             rows_data = next(
@@ -750,8 +768,8 @@ class DeribitLinearSwapBehavior(VenueBehavior):
         terminal state with the ``label`` echo intact. Trigger orders that
         fired settle in place under their own order id, and an untriggered
         cancel is listed only with ``include_unfilled`` — both are covered
-        here. ``get_order_state`` does not serve untriggered-cancelled
-        trigger orders, so the listing is the authoritative read-back.
+        here. ``get_order_state`` does not serve cancelled untriggered
+        trigger orders, so the listing is the authoritative read back.
         """
         adapter = self._adapter
         if symbol is not None:
@@ -795,8 +813,8 @@ class DeribitLinearSwapBehavior(VenueBehavior):
     ) -> list[Mapping[str, object]]:
         """Read the trigger order log across the account's settle currencies.
 
-        ``get_order_state`` and the order history listings never serve an
-        untriggered-cancelled trigger order; ``get_trigger_order_history``
+        ``get_order_state`` and the order history listings never serve a
+        cancelled untriggered trigger order; ``get_trigger_order_history``
         is the only read surface for it. Rows carry no ``label`` echo, so
         lookups match ``trigger_order_id`` — the full venue order id —
         against the platform id recorded at placement. The
@@ -1113,9 +1131,9 @@ class DeribitLinearSwapBehavior(VenueBehavior):
     ) -> None:
         """Clear the named protection sides on one Deribit net position.
 
-        Only the named sides are removed; the kept side is re-placed while
+        Only the named sides are removed; the kept side is placed again while
         the position stays open. A flat position cancels every owned order
-        and re-places nothing.
+        and places nothing again.
         """
         if not self._protection_profile(instrument):
             return await super().clear_position_tpsl(
@@ -1201,7 +1219,7 @@ class DeribitLinearSwapBehavior(VenueBehavior):
         """Return the normalized position entry for *position_id*, or ``None``.
 
         The synthesized leg id is ``<symbol>:<side>``, so the match is on the
-        unified symbol plus the direction that id encodes — one-way mode
+        unified symbol plus the direction that id encodes — one way mode
         keeps exactly one row per instrument.
         """
         response = await self.fetch_position_entries(client)
