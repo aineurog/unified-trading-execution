@@ -223,9 +223,10 @@ class CcxtProfileRegistry:
 # environment, which is the substitute used because Kraken advertises no sandbox
 # at the pinned CCXT release. Gate linear swaps are validated against the
 # venue testnet at sandbox_validated. BingX linear swaps are validated
-# against the demo environment at certified. Derive linear swaps are
-# validated against the venue testnet at certified. Bitget linear swaps stay
-# out of the shipped allowlist until their certification record exists.
+# against the demo environment at certified. Derive linear swaps and Deribit
+# linear swaps are validated against the venue testnet at certified. Bitget
+# linear swaps stay out of the shipped allowlist until their certification
+# record exists.
 DEFAULT_PROFILE_REGISTRY = CcxtProfileRegistry(
     (
         ProfileCertification(
@@ -366,6 +367,44 @@ DEFAULT_PROFILE_REGISTRY = CcxtProfileRegistry(
                 "carry no position identity, and the balance channel is "
                 "subaccount scoped with totals only. Validated by the "
                 "recorded testnet conformance runs."
+            ),
+        ),
+        ProfileCertification(
+            key=ExchangeProfileKey(
+                "deribit",
+                CcxtMarketType.SWAP,
+                "linear",
+                CcxtEnvironment.SANDBOX,
+            ),
+            status=CertificationStatus.CERTIFIED,
+            capabilities=frozenset(
+                {
+                    ProfileCapability.ORDER_TYPES,
+                    ProfileCapability.CLIENT_ORDER_ID,
+                    ProfileCapability.POSITION_IDENTITY,
+                    ProfileCapability.RECONCILIATION,
+                    ProfileCapability.MARKET_DATA,
+                    ProfileCapability.PROTECTION,
+                    ProfileCapability.TRAILING,
+                    ProfileCapability.STREAMS,
+                }
+            ),
+            account_modes=frozenset({"net"}),
+            notes=(
+                "Deribit linear swaps on the venue testnet, net account mode. "
+                "Regular and trigger orders share one order space, and the "
+                "client order id travels in the venue label as a reversible "
+                "32 hex encoding. Trigger orders fire in place under their "
+                "own order id, and a cancelled untriggered trigger resolves "
+                "through the trigger order history. Position identity is the "
+                "synthesized symbol and side leg id, and fills join through "
+                "the venue order id map built from the label echo. Position "
+                "protection uses two owned reduce only market on trigger "
+                "legs, and synthetic trailing ratchets the stop while "
+                "preserving the take profit. There is no position stream, so "
+                "positions stay REST authoritative while orders, fills, and "
+                "balance stream. Validated by the recorded testnet conformance "
+                "runs."
             ),
         ),
     )

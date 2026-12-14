@@ -57,9 +57,13 @@ def _derive_sandbox_linear() -> ExchangeProfileKey:
     return ExchangeProfileKey("derive", CcxtMarketType.SWAP, "linear", CcxtEnvironment.SANDBOX)
 
 
+def _deribit_sandbox_linear() -> ExchangeProfileKey:
+    return ExchangeProfileKey("deribit", CcxtMarketType.SWAP, "linear", CcxtEnvironment.SANDBOX)
+
+
 class TestShippedAllowlist:
     def test_default_registry_lists_the_reviewed_profiles(self) -> None:
-        assert len(DEFAULT_PROFILE_REGISTRY.profiles) == 5
+        assert len(DEFAULT_PROFILE_REGISTRY.profiles) == 6
 
         kraken = DEFAULT_PROFILE_REGISTRY.lookup(_kraken_spot())
         assert kraken is not None
@@ -122,6 +126,20 @@ class TestShippedAllowlist:
         assert derive.certifies(ProfileCapability.STREAMS)
         assert derive.account_modes == frozenset({"net"})
 
+        deribit = DEFAULT_PROFILE_REGISTRY.lookup(_deribit_sandbox_linear())
+        assert deribit is not None
+        assert deribit.status is CertificationStatus.CERTIFIED
+        assert deribit.is_usable is True
+        assert deribit.certifies(ProfileCapability.ORDER_TYPES)
+        assert deribit.certifies(ProfileCapability.CLIENT_ORDER_ID)
+        assert deribit.certifies(ProfileCapability.POSITION_IDENTITY)
+        assert deribit.certifies(ProfileCapability.RECONCILIATION)
+        assert deribit.certifies(ProfileCapability.MARKET_DATA)
+        assert deribit.certifies(ProfileCapability.PROTECTION)
+        assert deribit.certifies(ProfileCapability.TRAILING)
+        assert deribit.certifies(ProfileCapability.STREAMS)
+        assert deribit.account_modes == frozenset({"net"})
+
     def test_bitget_demo_linear_is_held_until_its_record_exists(self) -> None:
         assert DEFAULT_PROFILE_REGISTRY.lookup(_bitget_demo_linear()) is None
         with pytest.raises(UnsupportedProfileError, match="not reviewed"):
@@ -162,6 +180,28 @@ class TestShippedAllowlist:
     def test_derive_profile_denies_a_hedge_account(self) -> None:
         with pytest.raises(UnsupportedProfileError, match="does not permit"):
             resolve_profile(_derive_sandbox_linear(), account_mode="hedge")
+
+    def test_deribit_sandbox_linear_profile_resolves(self) -> None:
+        profile = resolve_profile(_deribit_sandbox_linear(), account_mode="net")
+        assert profile.status is CertificationStatus.CERTIFIED
+
+    def test_deribit_profile_denies_a_hedge_account(self) -> None:
+        with pytest.raises(UnsupportedProfileError, match="does not permit"):
+            resolve_profile(_deribit_sandbox_linear(), account_mode="hedge")
+
+    @pytest.mark.parametrize(
+        "key",
+        [
+            ExchangeProfileKey("deribit", CcxtMarketType.SWAP, "linear"),
+            ExchangeProfileKey("deribit", CcxtMarketType.SWAP, "linear", CcxtEnvironment.DEMO),
+            ExchangeProfileKey("deribit", CcxtMarketType.SWAP, "linear", CcxtEnvironment.LIVE),
+            ExchangeProfileKey("deribit", CcxtMarketType.SPOT, environment=CcxtEnvironment.SANDBOX),
+            ExchangeProfileKey("deribit", CcxtMarketType.SWAP, "inverse", CcxtEnvironment.SANDBOX),
+        ],
+    )
+    def test_unreviewed_deribit_profiles_are_denied(self, key: ExchangeProfileKey) -> None:
+        with pytest.raises(UnsupportedProfileError, match="not reviewed"):
+            resolve_profile(key)
 
     @pytest.mark.parametrize(
         "key",

@@ -32,6 +32,9 @@ BINGX_LINEAR_DEMO = ExchangeProfileKey("bingx", CcxtMarketType.SWAP, "linear", C
 DERIVE_LINEAR_SANDBOX = ExchangeProfileKey(
     "derive", CcxtMarketType.SWAP, "linear", CcxtEnvironment.SANDBOX
 )
+DERIBIT_LINEAR_SANDBOX = ExchangeProfileKey(
+    "deribit", CcxtMarketType.SWAP, "linear", CcxtEnvironment.SANDBOX
+)
 BITGET_LINEAR_DEMO = ExchangeProfileKey(
     "bitget", CcxtMarketType.SWAP, "linear", CcxtEnvironment.DEMO
 )
@@ -55,6 +58,7 @@ class TestShippedEnablement:
             GATE_LINEAR_SANDBOX,
             BINGX_LINEAR_DEMO,
             DERIVE_LINEAR_SANDBOX,
+            DERIBIT_LINEAR_SANDBOX,
         }
 
     def test_okx_certifies_exactly_the_reviewed_features(self) -> None:
@@ -121,6 +125,22 @@ class TestShippedEnablement:
             }
         )
 
+    def test_deribit_certifies_exactly_the_reviewed_features(self) -> None:
+        deribit = DEFAULT_PROFILE_REGISTRY.resolve(DERIBIT_LINEAR_SANDBOX, account_mode="net")
+
+        assert deribit.capabilities == frozenset(
+            {
+                ProfileCapability.ORDER_TYPES,
+                ProfileCapability.CLIENT_ORDER_ID,
+                ProfileCapability.POSITION_IDENTITY,
+                ProfileCapability.RECONCILIATION,
+                ProfileCapability.MARKET_DATA,
+                ProfileCapability.PROTECTION,
+                ProfileCapability.TRAILING,
+                ProfileCapability.STREAMS,
+            }
+        )
+
     def test_bitget_is_held_until_its_record_exists(self) -> None:
         with pytest.raises(UnsupportedProfileError, match="not reviewed"):
             DEFAULT_PROFILE_REGISTRY.resolve(BITGET_LINEAR_DEMO)
@@ -169,6 +189,11 @@ class TestMarketAndEnvironmentScope:
             ExchangeProfileKey("derive", CcxtMarketType.SWAP, "linear", CcxtEnvironment.LIVE),
             ExchangeProfileKey("derive", CcxtMarketType.SPOT, environment=CcxtEnvironment.SANDBOX),
             ExchangeProfileKey("derive", CcxtMarketType.SWAP, "inverse", CcxtEnvironment.SANDBOX),
+            ExchangeProfileKey("deribit", CcxtMarketType.SWAP, "linear"),
+            ExchangeProfileKey("deribit", CcxtMarketType.SWAP, "linear", CcxtEnvironment.DEMO),
+            ExchangeProfileKey("deribit", CcxtMarketType.SWAP, "linear", CcxtEnvironment.LIVE),
+            ExchangeProfileKey("deribit", CcxtMarketType.SPOT, environment=CcxtEnvironment.SANDBOX),
+            ExchangeProfileKey("deribit", CcxtMarketType.SWAP, "inverse", CcxtEnvironment.SANDBOX),
         ],
     )
     def test_unreviewed_variants_are_denied(self, key: ExchangeProfileKey) -> None:

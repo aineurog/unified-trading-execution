@@ -64,6 +64,19 @@ versioning once it reaches a stable API.
   carry no position identity and the balance channel is subaccount scoped
   with totals only, so both stay REST authoritative. Evidence lives at
   `packages/adapter-ccxt/certifications/derive-swap-linear.md`.
+- Sixth entry in the shipped allowlist for Deribit linear swaps on the venue
+  testnet, net account mode, recorded as `certified` after passing testnet
+  conformance runs. Regular and trigger orders share one order space and the
+  client order id travels in the venue `label` as a reversible 32 hex encoding;
+  a resting trigger fires in place under its own order id and a cancelled
+  untriggered trigger resolves through the trigger order history. Position
+  identity is the synthesized `<symbol>:<side>` leg id, and fills join through
+  the venue order id map built from the label echo. Position protection uses
+  two owned reduce only market on trigger legs, and synthetic trailing ratchets
+  the stop while preserving the take profit. The venue exposes no position
+  stream, so positions stay REST authoritative while orders, fills, and
+  balance stream. Evidence lives at
+  `packages/adapter-ccxt/certifications/deribit-swap-linear.md`.
 - A capability matrix that enables a feature only when the profile certifies
   it and the implementation serves it. Denied and stale profiles enable
   nothing, and no feature is inferred from CCXT `has` flags.

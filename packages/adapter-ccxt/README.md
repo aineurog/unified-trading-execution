@@ -86,17 +86,30 @@ the balance channel is subaccount scoped with totals only, so both stay REST
 authoritative. The recorded testnet runs are at
 `certifications/derive-swap-linear.md`.
 
+The sixth entry in the shipped allowlist is Deribit linear swaps on the venue
+testnet, in net account mode, recorded as `certified`. Regular and trigger
+orders share one order space, the client order id travels in the venue `label`
+as a reversible 32 hex encoding, and a resting trigger fires in place under its
+own order id. Position identity is the synthesized `<symbol>:<side>` leg id,
+and fills join through the venue order id map built from the label echo.
+Position protection uses two owned reduce only market on trigger legs, and
+synthetic trailing ratchets the stop while preserving the take profit. The
+venue exposes no position stream, so positions stay REST authoritative while
+orders, fills, and balance stream. The recorded testnet runs are at
+`certifications/deribit-swap-linear.md`.
+
 Private streams are implemented behind `STREAMS` evidence: a profile that
 certifies them builds the client from `ccxt.pro` and supervises order, fill,
 balance, and position watches with reconnect and REST gap repair. OKX linear
 swaps in the demo environment, Gate linear swaps on the testnet, BingX
-linear swaps in the demo environment, and Derive linear swaps on the testnet
-certify `STREAMS`; no other shipped profile does, and streams never downgrade
-silently to polling. Derive subscribes orders, fills, and positions on one
-pinned subaccount and does not subscribe the balance channel at all; its
-position deltas are dropped and positions and balances stay REST
-authoritative. The demo conformance harness validates the supervisor with
-`--streams`.
+linear swaps in the demo environment, Derive linear swaps on the testnet, and
+Deribit linear swaps on the testnet certify `STREAMS`; no other shipped profile
+does, and streams never downgrade silently to polling. Derive subscribes
+orders, fills, and positions on one pinned subaccount and does not subscribe
+the balance channel at all; its position deltas are dropped and positions and
+balances stay REST authoritative. Deribit has no position watch method, so
+positions stay REST authoritative while orders, fills, and balance stream.
+The conformance harnesses validate the supervisor with `--streams`.
 
 ## Installation
 
@@ -146,7 +159,8 @@ pytest packages/adapter-ccxt/tests/
 
 The suite covers profile selection, capability reporting, the venue behavior
 contract, Kraken spot, OKX linear swap, Gate linear swap, BingX linear
-swap, and Derive linear swap order translation, trigger orders, recovery,
+swap, Derive linear swap, and Deribit linear swap order translation, trigger
+orders, recovery,
 reconciliation, market data,
 rate limits, the read
 only probe, private stream translation and supervision, the owned position
@@ -298,6 +312,42 @@ python packages/adapter-ccxt/conformance/derive_swap_linear_sandbox.py --restart
 `--symbol` pins a CCXT unified symbol; picking a symbol in a different risk
 universe (for example `XRP/USDC:USDC`) exercises the subaccount routing.
 `--trigger-fire-timeout` and `--trigger-fire-offset` tune the trigger
+passes.
+
+`conformance/deribit_swap_linear_sandbox.py` is the operator run pass for the
+Deribit linear swap testnet profile. It reads credentials from
+`DERIBIT_TESTNET_API_KEY` and `DERIBIT_TESTNET_API_SECRET` and never prints
+them. The same mode flags apply:
+
+```bash
+# Read only: market resolution, balances, positions, open orders, fills
+python packages/adapter-ccxt/conformance/deribit_swap_linear_sandbox.py
+
+# Place, read back, recover, and cancel a regular limit and a trigger order
+python packages/adapter-ccxt/conformance/deribit_swap_linear_sandbox.py --execute
+
+# Also place a small market order and confirm a fill joins
+python packages/adapter-ccxt/conformance/deribit_swap_linear_sandbox.py --market-order
+
+# Validate private streams for the shipped profile
+python packages/adapter-ccxt/conformance/deribit_swap_linear_sandbox.py --streams
+
+# Exercise position TP/SL set, get, and clear on one opened position
+python packages/adapter-ccxt/conformance/deribit_swap_linear_sandbox.py --protection
+
+# Exercise synthetic trailing over the owned protection on one opened position
+python packages/adapter-ccxt/conformance/deribit_swap_linear_sandbox.py --trailing
+
+# Prove a fired trigger's fill joins back to the client id
+python packages/adapter-ccxt/conformance/deribit_swap_linear_sandbox.py --trigger-fire
+
+# Prove a fresh adapter backfills fills after a restart with no session state
+python packages/adapter-ccxt/conformance/deribit_swap_linear_sandbox.py --restart-backfill
+```
+
+The position channel check prints an expected `SKIP` because the venue exposes
+no position stream. `--symbol` and `--quantity` pin the instrument and size,
+and `--trigger-fire-timeout` and `--trigger-fire-offset` tune the trigger
 passes.
 
 Every step prints one `PASS`, `FAIL`, or `SKIP` line, and the process exits non
