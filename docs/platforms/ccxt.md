@@ -44,6 +44,13 @@ an exact reviewed profile, and the profile must be usable.
     and position and balance streams stay REST authoritative; see the
     certification record for the full evidence.
 
+    The sixth entry in the shipped allowlist is Deribit linear swaps on the
+    venue testnet, recorded as `certified` after the recorded testnet
+    conformance runs. It is usable only against the Deribit testnet and only
+    in net account mode. Regular and trigger orders share one order space and
+    there is no position stream, so positions stay REST authoritative; see the
+    certification record for the full evidence.
+
 ## Installation
 
 The adapter ships inside the core distribution. Install the `ccxt` extra to get
@@ -96,7 +103,7 @@ The features are `order_types`, `client_order_id`, `position_identity`,
 Certification is per feature: a profile can certify orders and market data while
 leaving protection or streams unsupported.
 
-The shipped allowlist contains five entries:
+The shipped allowlist contains six entries:
 
 | Profile | Status | Usable |
 | --- | --- | --- |
@@ -105,6 +112,7 @@ The shipped allowlist contains five entries:
 | Gate linear swaps, sandbox (testnet), net account mode | `sandbox_validated` | Yes |
 | BingX linear swaps, demo, net account mode | `certified` | Yes |
 | Derive linear swaps, sandbox (testnet), net account mode | `certified` | Yes |
+| Deribit linear swaps, sandbox (testnet), net account mode | `certified` | Yes |
 
 Because a `candidate` profile is denied, this raises:
 
@@ -205,8 +213,9 @@ Bindings live in one static map in
 bind Kraken spot to `KrakenSpotBehavior`, OKX linear swap to
 `OkxLinearSwapBehavior`, Bitget linear swap to `BitgetLinearSwapBehavior`,
 Gate linear swap to `GateLinearSwapBehavior`, BingX linear swap to
-`BingXLinearSwapBehavior`, and Derive linear swap to
-`DeriveLinearSwapBehavior`.
+`BingXLinearSwapBehavior`, Derive linear swap to
+`DeriveLinearSwapBehavior`, and Deribit linear swap to
+`DeribitLinearSwapBehavior`.
 A profile with no entry keeps the unified default in `venues/base.py`, which is
 the generic path every venue starts from.
 
@@ -349,6 +358,12 @@ its own review. Margin is held in per risk universe subaccounts: every
 private call is scoped to a `subaccount_id`, order placement resolves the
 subaccount covering the instrument's risk universe, and account wide reads
 fan out over every discovered subaccount.
+
+Deribit provides only a testnet, reached through `set_sandbox_mode(True)`
+against `test.deribit.com` for REST and the testnet WebSocket host for private
+streams. There is no separate demo trading flag, so a `sandbox` profile is the
+only Deribit profile that is not live; `live` is not shipped and would need
+its own review.
 
 ## Capability matrix
 
@@ -511,6 +526,28 @@ history listings because `get_order` answers only for open regular orders.
 Every create is signed with a required `max_fee` ceiling and a pinned
 `signature_expiry_sec`.
 
+### Deribit linear swap testnet capability answer
+
+| Capability | Deribit linear swaps today |
+| --- | --- |
+| Order types | `MARKET`, `LIMIT`, `STOP`, `STOP_LIMIT` |
+| Client order ID | Round trips through the venue `label` as a reversible 32 hex encoding |
+| Position identity | Synthesized `<symbol>:<side>` leg id, net mode only |
+| Reconciliation | Balances, open orders per settle currency, order history, fills, trigger history, restart backfill |
+| Market data | Ticker with mark, and candles |
+| Position protection | Certified: two owned reduce only market on trigger legs, `last` or `mark` basis |
+| Native trailing | Explicitly unsupported: the venue has no certified trailing surface |
+| Synthetic trailing | Certified through the owned protection |
+| Private streams | Certified for orders, fills, and balance; there is no position channel, so positions stay REST authoritative |
+
+Deribit regular and trigger orders share one order space. A resting trigger
+reports `untriggered`, fires in place under the same order id with its label
+retained, and maps `triggered` to `OPEN` until it reaches a terminal state.
+Fill rows carry no label, so fills join through the venue order id map built
+from open orders and order history. A cancelled untriggered trigger is absent
+from the order state and history listings and resolves through the trigger
+order history, matched on `trigger_order_id`.
+
 Profiles without a proven set, get, and clear behavior — Kraken spot and Bitget
 linear swaps — raise `NotImplementedError` instead of reporting a false
 absence. Gate linear swaps implement the protection lifecycle as owned trigger
@@ -519,7 +556,9 @@ set, read back, side preservation, clear, and a trailing ratchet that preserves
 the take profit. BingX linear swaps certify the same contract from the
 recorded demo runs with owned reduce only market on trigger legs bound at the
 position level. Derive linear swaps certify it from the recorded testnet runs
-with two owned reduce only trigger legs per position at mark basis. Native
+with two owned reduce only trigger legs per position at mark basis. Deribit
+linear swaps certify it from the recorded testnet runs with two owned reduce
+only market on trigger legs at last or mark basis. Native
 position scoped trailing is unsupported for every reviewed profile; synthetic
 trailing is reported when the profile certifies protection and trailing and
 the protection can set a stop while preserving the unmentioned side.
@@ -632,6 +671,24 @@ because the profile is net account mode only. Order level `take_profit` or
 `stop_loss` attachments are rejected; Derive models protection as owned
 reduce only trigger legs instead.
 
+### Deribit linear swap order types and time in force
+
+| Unified order type | CCXT payload | Parameters | Allowed time in force |
+| --- | --- | --- | --- |
+| `MARKET` | `market` | `label` | `GTC` |
+| `LIMIT` | `limit` with `price` | `label`, `timeInForce` for non `GTC` | `GTC`, `IOC`, `FOK` |
+| `STOP` | `market` with `stopLossPrice` | `label` | `GTC` |
+| `STOP_LIMIT` | `limit` with `price` and `stopLossPrice` | `label` | `GTC` |
+
+CCXT maps `stopLossPrice` to the venue `stop_market` and `stop_limit` trigger
+types carrying a `trigger_price`; the venue defaults the trigger basis to
+`last_price` and the adapter does not override it for user stops. Trigger
+orders rest in the same order space as regular orders with
+`order_state="untriggered"`. `reduce_only` is forwarded as `reduceOnly`.
+Deribit linear contracts are USDC margined perpetual swaps; the venue reports a
+year 3000 sentinel as `expiration_timestamp`, which the behavior clears from
+swap markets before instrument resolution so the shared swap rules apply.
+
 ### Rejected order features
 
 The Kraken spot profile rejects these rather than approximating them:
@@ -663,6 +720,12 @@ The Derive linear swap profile rejects:
 - Order level `take_profit` or `stop_loss` attachments.
 - `STOP` orders and any time in force outside the table above.
 
+The Deribit linear swap profile rejects:
+
+- `position_id` targeting: the profile is net account mode only.
+- Order level `take_profit` or `stop_loss` attachments.
+- Any time in force outside the table above.
+
 ### Client order IDs
 
 Kraken accepts a dashed or plain UUID verbatim, or free text of at most 18
@@ -689,6 +752,15 @@ BingX. A venue echo is rewritten back to the dashed UUID; anything else,
 including the adapter's own `ute<hash>` protection labels, is left verbatim.
 Free text is rejected rather than truncated.
 
+Deribit echoes the order `label` verbatim and accepts up to 64 characters, so
+the adapter sends the 32 lowercase hex characters of the UUID — the same
+reversible encoding shape as OKX, Gate, BingX, and Derive. A venue echo is
+rewritten back to the dashed UUID; anything else is left verbatim. Free text
+is rejected rather than truncated. Protection legs carry deterministic 28
+character `ute` labels built from the position id hash, the side mask, and a
+hash of the trigger prices and bases. User order ids cannot collide with that
+shape because a UUID is sent as plain hex.
+
 ### Modify and cancel
 
 `modify_order` amends a resting, unfilled limit order on Kraken spot. Only price
@@ -703,7 +775,10 @@ carries the venue's own fill values. Kraken cancels through its `cl_ord_id`
 field. OKX needs the market symbol and whether the order is a trigger order,
 which the adapter remembers from submission or reads from the listing. Gate
 cancellation resolves the order across both the regular and trigger order
-spaces.
+spaces. Deribit cancellation scans the open listing and then order history, and
+resolves a cancelled untriggered trigger through the trigger order history; a
+repeated cancel returns the cancelled state without issuing a second venue
+cancel.
 
 ### Submission recovery
 
@@ -723,6 +798,15 @@ incomplete search is never reported as absence.
 A Gate lookup scans the regular and trigger order spaces, open listings first
 and then finished history, using the remembered symbol and trigger flag when
 present. Listings page with the venue `offset`/`limit` parameters.
+
+A Deribit lookup scans the open listing and then order history, matching the
+echoed `label`. When the session remembers the venue id and symbol,
+`get_order_state` is preferred because it serves every lifecycle state that it
+reports, including cancelled orders. A cancelled untriggered trigger resolves
+through the trigger order history when the listings do not surface it. Absence
+is reported only when the open and history lookups complete; a lookup failure
+raises. A snapshot is returned only when the echoed client order id matches the
+submission.
 
 `fetch_platform_order_snapshot` returns a snapshot only when the echoed client
 order ID proves the entry belongs to this submission. Core uses it after an
@@ -745,7 +829,15 @@ fills = await engine.fetch_fills()
   `id` is a constant shared across contracts by margin tier and cannot identify
   a leg. A Derive leg id derives from `subaccount_id:symbol` because position
   rows carry no venue id; reads fan out over every risk universe subaccount.
-- **Balances** are keyed by currency.
+  A Deribit leg id is synthesized as `<symbol>:<side>` because position rows
+  carry no venue id or open time; rows are normalized from `size_currency`
+  (falling back to `delta`), and flat rows reporting direction `zero` are
+  dropped.
+- **Balances** are keyed by currency. Deribit balances are rebuilt on a margin
+  basis: `free` is `available_funds`, `used` is `initial_margin` plus
+  `open_orders_margin` plus `locked_balance`, and `total` is their sum, so the
+  venue equity including unrealized profit and loss is not forced into the free
+  and used split.
 - **Open orders** are keyed by client order ID where the venue echoes it. An
   order with no client order ID is keyed under a namespaced venue id so core's
   orphan policy sees it instead of losing it. A protection order this profile
@@ -755,7 +847,10 @@ fills = await engine.fetch_fills()
   open orders likewise combine the regular and `price_orders` trigger spaces
   and page with the venue `offset`/`limit` parameters. Derive open orders
   combine the regular and `get_trigger_orders` listings across every
-  subaccount, because `get_order` answers only for open regular orders.
+  subaccount, because `get_order` answers only for open regular orders. Deribit
+  open orders read `get_open_orders_by_currency` per settlement currency when
+  no symbol is pinned; owned protection legs are skipped so they never enter
+  the order mirror or stream.
 - **Fills** are grouped by the client order ID they join to. Kraken trades carry
   the venue order id but not the client order ID, so fills join through open and
   closed order snapshots from the same pass. OKX fires a trigger into a child
@@ -767,7 +862,11 @@ fills = await engine.fetch_fills()
   restart with no session state the trades listing falls back to the settle
   scoped unfiltered call. Derive fills join through the order `label` echo,
   and a fired trigger settles in place so its fill carries the trigger's own
-  order id. Unjoined trades keep a namespaced venue key and
+  order id. Deribit trade rows carry no client id, so fills read
+  `fetch_my_trades` per candidate symbol and join through the venue order id
+  map built from the session refs, open orders, and order history; on a flat
+  book in a fresh session, finished order history supplies the candidate
+  symbols. Unjoined trades keep a namespaced venue key and
   still reconcile by `platform_fill_id`.
 
 Reads page through the venue with a bounded page budget. A malformed entry is
@@ -796,11 +895,11 @@ them on only when it certifies `STREAMS`; the adapter then builds the client
 from `ccxt.pro` instead of `ccxt.async_support`. A profile without that evidence
 stays on the REST client and reports stream methods as unavailable. OKX linear
 swaps in the demo environment, Gate linear swaps on the testnet, BingX
-linear swaps in the demo environment, and Derive linear swaps on the testnet
-certify `STREAMS`; no other shipped profile does, and streams never downgrade
-silently to polling. The OKX demo conformance harness validates the supervisor with
-`--streams`, the position protection contract with `--protection`, and
-synthetic trailing with `--trailing`.
+linear swaps in the demo environment, Derive linear swaps on the testnet, and
+Deribit linear swaps on the testnet certify `STREAMS`; no other shipped profile
+does, and streams never downgrade silently to polling. The conformance harnesses
+validate the supervisor with `--streams`, the position protection contract with
+`--protection`, and synthetic trailing with `--trailing`.
 
 Gate streams carry documented limitations recorded in its certification
 record. Order and fill channels (`futures.orders`, `futures.usertrades`)
@@ -825,6 +924,16 @@ channel is not subscribed at all: it is subaccount scoped while the unified
 account spans many, and it carries totals without the margin in use, so
 `supports_balance_stream` returns `False` and REST `fetch_balance` is the
 only balance source.
+
+Deribit streams carry documented limitations recorded in its certification
+record. The pinned class exposes no `watch_positions` method for Deribit, so
+there is no position channel and REST `fetch_positions` stays authoritative;
+the conformance harness prints an expected `SKIP` for the position check. The
+balance watch covers the configured currencies (BTC, ETH, SOL, and USDC by
+default) and publishes only the currency each push names, never treating the
+partial snapshot as evidence about other currencies. Order and trade channels
+stream lifecycle and fill updates on the shared order space, so resting trigger
+states and fired fills stream through the same translation as REST.
 
 The supervisor runs one task per channel the pinned class exposes:
 
@@ -914,15 +1023,17 @@ truncated message cross the boundary.
   swaps are usable only on the venue testnet and only in net account mode,
   recorded as `sandbox_validated`. BingX linear swaps are usable only in the
   demo environment and only in net account mode. Derive linear swaps are
-  usable only on the venue testnet and only in net account mode.
+  usable only on the venue testnet and only in net account mode. Deribit linear
+  swaps are usable only on the venue testnet and only in net account mode.
 - Position protection is certified for OKX linear swaps in a net account by the
   recorded demo run, for Gate linear swaps by the recorded testnet
-  `--protection` run, for BingX linear swaps by the recorded demo run, and for
-  Derive linear swaps by the recorded testnet run. Every other reviewed
-  profile is unsupported.
+  `--protection` run, for BingX linear swaps by the recorded demo run, for
+  Derive linear swaps by the recorded testnet run, and for Deribit linear swaps
+  by the recorded testnet run. Every other reviewed profile is unsupported.
 - Native position scoped trailing is unsupported. Synthetic trailing is
-  certified over the OKX, Gate, BingX, and Derive owned protection, and the
-  matrix reports it because those profiles certify protection and trailing.
+  certified over the OKX, Gate, BingX, Derive, and Deribit owned protection,
+  and the matrix reports it because those profiles certify protection and
+  trailing.
 - Fill backfill after a restart falls back to the settle scoped trades listing
   only when the adapter knows no symbols. If another symbol still has a
   position or open order, a fill for a symbol that closed while the adapter was
@@ -930,18 +1041,22 @@ truncated message cross the boundary.
   balance reconciliation still heal the stored state.
 - Private streams run only for a profile that certifies `STREAMS`. OKX linear
   swaps in the demo environment, Gate linear swaps on the testnet, BingX
-  linear swaps in the demo environment, and Derive linear swaps on the testnet
-  certify it; other shipped profiles do not. Streams never downgrade silently
+  linear swaps in the demo environment, Derive linear swaps on the testnet, and
+  Deribit linear swaps on the testnet certify it; other shipped profiles do
+  not. Streams never downgrade silently
   to polling. Gate position and balance channels are subscribed but publish
   nothing by design, and its trigger orders are covered by REST reconcile
   rather than streams. Derive subscribes orders, fills, and positions on one
   pinned subaccount; position deltas are dropped and the balance channel is
-  not subscribed, so positions and balances are REST authoritative.
+  not subscribed, so positions and balances are REST authoritative. Deribit has
+  no position channel, so positions stay REST authoritative while orders,
+  fills, and balance stream.
 - Symbol resolution is exact. Unknown, inactive, and ambiguous markets are
   rejected; the adapter does not guess a market from a similar name.
-- Only Kraken spot, OKX linear swap, and Gate linear swap order mapping is
-  reviewed. Any other exchange or market family is rejected until its own
-  mapping is documented and tested.
+- Only Kraken spot, OKX linear swap, Gate linear swap, BingX linear swap,
+  Derive linear swap, and Deribit linear swap order mapping is reviewed. Any
+  other exchange or market family is rejected until its own mapping is
+  documented and tested.
 - `oanda` and `polymarket` are excluded from CCXT use, and tuples already served
   by a native adapter are rejected.
 

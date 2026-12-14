@@ -1058,3 +1058,168 @@ def _derive_basis(value: object) -> TrailingBasis | None:
     if not isinstance(value, str):
         return None
     return _DERIVE_PRICE_TYPE_BASES.get(value.strip().lower())
+
+
+# ---------------------------------------------------------------------------
+# Deribit linear swap position protection (owned trigger legs)
+# ---------------------------------------------------------------------------
+#
+# Deribit has no attached position TP/SL object; protection is two ordinary
+# trigger orders per position — a ``stop_market`` leg and a ``take_market``
+# leg — each reduce only at market on trigger, placed through the
+# ``stopLossPrice``/``takeProfitPrice`` order params which CCXT maps to the
+# venue ``stop_*``/``take_*`` order types. Ownership is marked by a
+# deterministic ``ute<hash>`` client id carried in the venue ``label`` field
+# so reads and clears survive a restart without local state. The venue
+# reports the trigger basis in ``info.trigger`` and the trigger price in
+# ``info.trigger_price``; the unified parse drops both, so the raw fields are
+# authoritative here.
+
+_DERIBIT_PROTECTION_ID_PATTERN = re.compile(
+    rf"^{_PROTECTION_ID_PREFIX}[0-9a-f]{{{_POSITION_HASH_CHARS}}}"
+    rf"[ts][0-9a-f]{{{_CONTENT_HASH_CHARS}}}$"
+)
+_DERIBIT_BASIS_TRIGGERS: dict[TrailingBasis, str] = {
+    TrailingBasis.LAST: "last_price",
+    TrailingBasis.MARK: "mark_price",
+}
+_DERIBIT_TRIGGER_BASES: dict[str, TrailingBasis] = {
+    value: key for key, value in _DERIBIT_BASIS_TRIGGERS.items()
+}
+_DERIBIT_MASK_TAKE_PROFIT = "t"
+_DERIBIT_MASK_STOP_LOSS = "s"
+_DERIBIT_ID_MASK_INDEX = len(_PROTECTION_ID_PREFIX) + _POSITION_HASH_CHARS
+_DERIBIT_TRIGGER_FOR_MASK = {
+    _DERIBIT_MASK_TAKE_PROFIT: "take_market",
+    _DERIBIT_MASK_STOP_LOSS: "stop_market",
+}
+_DERIBIT_TRIGGER_TYPES = frozenset(_DERIBIT_TRIGGER_FOR_MASK.values())
+
+
+def deribit_protection_prefix(position_id: str) -> str:
+    """Return the ``label`` prefix marking orders owned for one Deribit position."""
+    return _protection_prefix(position_id)
+
+
+def deribit_protection_client_order_ids(
+    position_id: str,
+    *,
+    take_profit_price: str | None = None,
+    stop_loss_price: str | None = None,
+    take_profit_type: str | None = None,
+    stop_loss_type: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Return the ``label`` ids for one position's two protective legs.
+
+    Each side gets a deterministic id carrying the position prefix, a side
+    mask, and a hash of that side's trigger content, so an unchanged request
+    stays idempotent and a reprice gets fresh ids.
+    """
+    prefix = _protection_prefix(position_id)
+    take_profit_id = stop_loss_id = None
+    if take_profit_price is not None:
+        content = f"tp={take_profit_price}|tpType={take_profit_type or ''}"
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        take_profit_id = f"{prefix}{_DERIBIT_MASK_TAKE_PROFIT}{digest[:_CONTENT_HASH_CHARS]}"
+    if stop_loss_price is not None:
+        content = f"sl={stop_loss_price}|slType={stop_loss_type or ''}"
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        stop_loss_id = f"{prefix}{_DERIBIT_MASK_STOP_LOSS}{digest[:_CONTENT_HASH_CHARS]}"
+    if take_profit_id is None and stop_loss_id is None:
+        raise ValueError("at least one protective side is required")
+    return take_profit_id, stop_loss_id
+
+
+def deribit_trigger_basis(basis: TrailingBasis | None) -> str | None:
+    """Return the venue ``trigger`` value for a basis, or ``None`` for the default."""
+    if basis is None:
+        return None
+    trigger = _DERIBIT_BASIS_TRIGGERS.get(basis)
+    if trigger is None:
+        raise PlatformError(f"Deribit trigger basis {basis.value!r} is not supported")
+    return trigger
+
+
+def deribit_is_protection_id(candidate: object) -> bool:
+    """Whether a client order id value belongs to the Deribit protection scheme.
+
+    User client ids are UUIDs sent as 32 hex characters, which can never
+    match the ``ute<hash>`` shape, so the pattern alone is sufficient to
+    recognize a leg without knowing its position.
+    """
+    return (
+        isinstance(candidate, str)
+        and _DERIBIT_PROTECTION_ID_PATTERN.fullmatch(candidate) is not None
+    )
+
+
+def is_deribit_protection_entry(entry: Mapping[str, object], *, position_id: str) -> bool:
+    """Whether *entry* is one of the adapter's protective orders for *position_id*."""
+    candidate = entry_client_order_id(entry, exchange_id="deribit")
+    return (
+        deribit_is_protection_id(candidate)
+        and isinstance(candidate, str)
+        and candidate.startswith(deribit_protection_prefix(position_id))
+    )
+
+
+def parse_deribit_protection_entry(entry: Mapping[str, object]) -> ParsedProtection:
+    """Read one owned Deribit protective trigger order.
+
+    The side mask inside the deterministic ``label`` id says whether the leg
+    is the take profit or the stop loss; ``info.order_type`` must agree and
+    ``info.trigger_price``/``info.trigger`` carry the trigger. Only market on
+    trigger legs are placed, so a ``*_limit`` or ``trailing_stop`` order type
+    is rejected.
+    """
+    info = entry.get("info")
+    if not isinstance(info, Mapping):
+        raise PlatformError("Deribit protective order is missing its raw payload")
+
+    candidate = entry_client_order_id(entry, exchange_id="deribit")
+    if (
+        not isinstance(candidate, str)
+        or _DERIBIT_PROTECTION_ID_PATTERN.fullmatch(candidate) is None
+    ):
+        raise PlatformError(f"Deribit protective order has an unreadable client id: {candidate!r}")
+    mask = candidate[_DERIBIT_ID_MASK_INDEX]
+    if mask not in (_DERIBIT_MASK_TAKE_PROFIT, _DERIBIT_MASK_STOP_LOSS):
+        raise PlatformError(f"Deribit protective order has an unreadable side mask: {candidate!r}")
+
+    raw_type = info.get("order_type")
+    if not isinstance(raw_type, str) or raw_type.strip() not in _DERIBIT_TRIGGER_TYPES:
+        raise PlatformError(
+            f"Deribit protective order has unsupported order type {raw_type!r}; "
+            "only market on trigger is supported"
+        )
+    venue_type = raw_type.strip()
+    if venue_type != _DERIBIT_TRIGGER_FOR_MASK[mask]:
+        raise PlatformError(
+            f"Deribit protective order side mask disagrees with order type {venue_type!r}"
+        )
+
+    raw_price = info.get("trigger_price")
+    if raw_price in (None, ""):
+        raise PlatformError("Deribit protective order is missing its trigger price")
+    price = _positive_decimal(raw_price, "trigger price")
+    basis = _deribit_basis(info.get("trigger"))
+    attachment = TpSlAttachment(trigger_price=price)
+    if mask == _DERIBIT_MASK_TAKE_PROFIT:
+        return ParsedProtection(
+            take_profit=attachment,
+            stop_loss=None,
+            take_profit_basis=basis,
+            stop_loss_basis=None,
+        )
+    return ParsedProtection(
+        take_profit=None,
+        stop_loss=attachment,
+        take_profit_basis=None,
+        stop_loss_basis=basis,
+    )
+
+
+def _deribit_basis(value: object) -> TrailingBasis | None:
+    if not isinstance(value, str):
+        return None
+    return _DERIBIT_TRIGGER_BASES.get(value.strip())
