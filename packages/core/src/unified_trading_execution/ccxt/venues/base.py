@@ -207,6 +207,16 @@ class VenueBehavior:
         """
         return None
 
+    def prepare_markets(self, client: Any) -> None:
+        """Normalize venue market entries after ``load_markets``.
+
+        The default does nothing. A venue whose unified market rows carry a
+        field the shared market rules reject for its product — for example a
+        perpetual sentinel ``expiry`` — overrides this hook to rewrite the
+        entries in place before any resolution runs.
+        """
+        return None
+
     async def prepare_streams(self, client: Any) -> None:
         """Run venue setup that must finish before stream channels subscribe.
 
@@ -225,6 +235,16 @@ class VenueBehavior:
         subaccount or carries totals without the margin in use overrides this
         to False; the channel is then not subscribed and REST
         ``fetch_balances`` stays authoritative.
+        """
+        return True
+
+    def supports_position_stream(self) -> bool:
+        """Whether the private position channel can feed the unified model.
+
+        The default is True. A venue with no position channel — or whose
+        pushes cannot derive a stable position identity — overrides this to
+        False; the channel is then not subscribed and REST
+        ``fetch_positions`` stays authoritative.
         """
         return True
 

@@ -68,6 +68,7 @@ _BITGET = _load_test_module("test_bitget_adapter")
 _GATE = _load_test_module("test_gate_adapter")
 _BINGX = _load_test_module("test_bingx_adapter")
 _DERIVE = _load_test_module("test_derive_adapter")
+_DERIBIT = _load_test_module("test_deribit_adapter")
 
 SWAP = CcxtMarketType.SWAP
 DEMO = CcxtEnvironment.DEMO
@@ -85,6 +86,7 @@ BITGET_KEY = ExchangeProfileKey("bitget", SWAP, "linear", DEMO)
 GATE_KEY = ExchangeProfileKey("gate", SWAP, "linear", SANDBOX)
 BINGX_KEY = ExchangeProfileKey("bingx", SWAP, "linear", DEMO)
 DERIVE_KEY = ExchangeProfileKey("derive", SWAP, "linear", SANDBOX)
+DERIBIT_KEY = ExchangeProfileKey("deribit", SWAP, "linear", SANDBOX)
 
 
 def _registry_for(key: ExchangeProfileKey) -> CcxtProfileRegistry:
@@ -323,6 +325,33 @@ async def _connect_derive(
     return adapter, recording.instances[0]
 
 
+async def _connect_deribit(
+    monkeypatch: pytest.MonkeyPatch,
+    capabilities: frozenset[ProfileCapability],
+) -> tuple[CcxtAdapter, Any]:
+    recording = _DERIBIT.RecordingFactory()
+    monkeypatch.setattr(ccxt_async, "deribit", recording)
+    registry = CcxtProfileRegistry(
+        (
+            ProfileCertification(
+                key=DERIBIT_KEY,
+                status=CertificationStatus.MOCK_TESTED,
+                capabilities=frozenset(capabilities),
+            ),
+        )
+    )
+    config = CcxtConfig(
+        "deribit",
+        market_type=SWAP,
+        subtype="linear",
+        environment=SANDBOX,
+        account_mode="net",
+    )
+    adapter = CcxtAdapter(config, profile_registry=registry)
+    await adapter.connect()
+    return adapter, recording.instances[0]
+
+
 async def _connect_kraken(monkeypatch: pytest.MonkeyPatch) -> tuple[CcxtAdapter, Any]:
     adapter = await _CAPS.connected(monkeypatch, market=_CAPS.SPOT_MARKET)
     return adapter, None
@@ -368,6 +397,14 @@ def _seed_derive_flat(exchange: Any) -> None:
     exchange.positions = [_DERIVE.make_position(contracts=0)]
 
 
+def _seed_deribit_open(exchange: Any) -> None:
+    exchange.positions = [_DERIBIT.make_position()]
+
+
+def _seed_deribit_flat(exchange: Any) -> None:
+    exchange.positions = [_DERIBIT.make_position(direction="zero", size_currency=0.0, delta=0.0)]
+
+
 def _bingx_protective_count(exchange: Any) -> int:
     return sum(1 for entry in exchange.live.values() if _BINGX.is_protection(entry))
 
@@ -378,6 +415,10 @@ def _derive_protective_count(exchange: Any) -> int:
         for entry in (*exchange.live.values(), *exchange.triggers.values())
         if _DERIVE.is_protection(entry)
     )
+
+
+def _deribit_protective_count(exchange: Any) -> int:
+    return sum(1 for entry in exchange.live.values() if _DERIBIT.is_protection(entry))
 
 
 def _gate_protective_count(exchange: Any) -> int:
@@ -453,6 +494,17 @@ PROTECTED_VENUES = (
         seed_flat=_seed_derive_flat,
         protective_count=_derive_protective_count,
     ),
+    ProtectedVenue(
+        name="deribit-linear-swap",
+        connect=_connect_deribit,
+        instrument=_DERIBIT.BTC_USDC_SWAP,
+        position_id=_DERIBIT.POSITION_ID,
+        take_profit_price="35000",
+        stop_loss_price="28000",
+        seed_open=_seed_deribit_open,
+        seed_flat=_seed_deribit_flat,
+        protective_count=_deribit_protective_count,
+    ),
 )
 
 ORDER_TYPE_VENUES = (
@@ -481,6 +533,11 @@ ORDER_TYPE_VENUES = (
         name="derive-linear-swap",
         connect=lambda mp: _connect_derive(mp, frozenset()),
         instrument=_DERIVE.BTC_USDT_SWAP,
+    ),
+    OrderTypeVenue(
+        name="deribit-linear-swap",
+        connect=lambda mp: _connect_deribit(mp, frozenset()),
+        instrument=_DERIBIT.BTC_USDC_SWAP,
     ),
 )
 

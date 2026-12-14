@@ -246,6 +246,7 @@ class CcxtAdapter(Adapter):
             try:
                 self._behavior.apply_environment(client)
                 await client.load_markets()
+                self._behavior.prepare_markets(client)
             except asyncio.CancelledError:
                 await self._close_client_quietly(client)
                 raise
@@ -795,8 +796,10 @@ class CcxtAdapter(Adapter):
                 StreamChannel("fills", lambda: client.watch_my_trades(), self._handle_fill_payload),
             ]
         )
-        if self._config.profile_key.market_type is not CcxtMarketType.SPOT and callable(
-            getattr(client, "watch_positions", None)
+        if (
+            self._config.profile_key.market_type is not CcxtMarketType.SPOT
+            and self._behavior.supports_position_stream()
+            and callable(getattr(client, "watch_positions", None))
         ):
             channels.append(
                 StreamChannel(
