@@ -765,14 +765,17 @@ class CcxtAdapter(Adapter):
     def _stream_channels(self, client: Any) -> tuple[StreamChannel, ...]:
         """Return the channels this client can supervise.
 
-        Orders and fills are the minimum: without both there is no stream
-        capability to claim. Balance and position watches are added when the
-        class exposes them and the behavior reports them usable, and positions
-        only for a market family with position legs.
+        Orders are the minimum: without them there is no stream capability to
+        claim. Fills are required only when the venue exposes a trade channel;
+        venues whose fills arrive inside order events or REST alone opt out
+        through ``supports_fill_stream``. Balance and position watches are
+        added when the class exposes them and the behavior reports them
+        usable, and positions only for a market family with position legs.
         """
-        if not callable(getattr(client, "watch_orders", None)) or not callable(
-            getattr(client, "watch_my_trades", None)
-        ):
+        if not callable(getattr(client, "watch_orders", None)):
+            return ()
+        fill_stream = self._behavior.supports_fill_stream()
+        if fill_stream and not callable(getattr(client, "watch_my_trades", None)):
             return ()
         # Balance subscribes first: on venues whose private channels share one
         # subscription hash (e.g. BingX ``swap:private``), a balance watch
@@ -790,12 +793,15 @@ class CcxtAdapter(Adapter):
                     self._handle_balance_payload,
                 )
             )
-        channels.extend(
-            [
-                StreamChannel("orders", lambda: client.watch_orders(), self._handle_order_payload),
-                StreamChannel("fills", lambda: client.watch_my_trades(), self._handle_fill_payload),
-            ]
+        channels.append(
+            StreamChannel("orders", lambda: client.watch_orders(), self._handle_order_payload)
         )
+        for name, watch in self._behavior.order_stream_watches(client):
+            channels.append(StreamChannel(name, watch, self._handle_order_payload))
+        if fill_stream and callable(getattr(client, "watch_my_trades", None)):
+            channels.append(
+                StreamChannel("fills", lambda: client.watch_my_trades(), self._handle_fill_payload)
+            )
         if (
             self._config.profile_key.market_type is not CcxtMarketType.SPOT
             and self._behavior.supports_position_stream()

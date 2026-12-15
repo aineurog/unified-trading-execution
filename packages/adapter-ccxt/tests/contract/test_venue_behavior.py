@@ -69,6 +69,7 @@ _GATE = _load_test_module("test_gate_adapter")
 _BINGX = _load_test_module("test_bingx_adapter")
 _DERIVE = _load_test_module("test_derive_adapter")
 _DERIBIT = _load_test_module("test_deribit_adapter")
+_BLOFIN = _load_test_module("test_blofin_adapter")
 
 SWAP = CcxtMarketType.SWAP
 DEMO = CcxtEnvironment.DEMO
@@ -87,6 +88,7 @@ GATE_KEY = ExchangeProfileKey("gate", SWAP, "linear", SANDBOX)
 BINGX_KEY = ExchangeProfileKey("bingx", SWAP, "linear", DEMO)
 DERIVE_KEY = ExchangeProfileKey("derive", SWAP, "linear", SANDBOX)
 DERIBIT_KEY = ExchangeProfileKey("deribit", SWAP, "linear", SANDBOX)
+BLOFIN_KEY = ExchangeProfileKey("blofin", SWAP, "linear", DEMO)
 
 
 def _registry_for(key: ExchangeProfileKey) -> CcxtProfileRegistry:
@@ -352,6 +354,33 @@ async def _connect_deribit(
     return adapter, recording.instances[0]
 
 
+async def _connect_blofin(
+    monkeypatch: pytest.MonkeyPatch,
+    capabilities: frozenset[ProfileCapability],
+) -> tuple[CcxtAdapter, Any]:
+    recording = _BLOFIN.RecordingFactory()
+    monkeypatch.setattr(ccxt_async, "blofin", recording)
+    registry = CcxtProfileRegistry(
+        (
+            ProfileCertification(
+                key=BLOFIN_KEY,
+                status=CertificationStatus.MOCK_TESTED,
+                capabilities=frozenset(capabilities),
+            ),
+        )
+    )
+    config = CcxtConfig(
+        "blofin",
+        market_type=SWAP,
+        subtype="linear",
+        environment=DEMO,
+        account_mode="net",
+    )
+    adapter = CcxtAdapter(config, profile_registry=registry)
+    await adapter.connect()
+    return adapter, recording.instances[0]
+
+
 async def _connect_kraken(monkeypatch: pytest.MonkeyPatch) -> tuple[CcxtAdapter, Any]:
     adapter = await _CAPS.connected(monkeypatch, market=_CAPS.SPOT_MARKET)
     return adapter, None
@@ -405,6 +434,14 @@ def _seed_deribit_flat(exchange: Any) -> None:
     exchange.positions = [_DERIBIT.make_position(direction="zero", size_currency=0.0, delta=0.0)]
 
 
+def _seed_blofin_open(exchange: Any) -> None:
+    exchange.positions = [_BLOFIN.make_position()]
+
+
+def _seed_blofin_flat(exchange: Any) -> None:
+    exchange.positions = [_BLOFIN.make_position(positions="0", contracts=0.0, side=None)]
+
+
 def _bingx_protective_count(exchange: Any) -> int:
     return sum(1 for entry in exchange.live.values() if _BINGX.is_protection(entry))
 
@@ -436,6 +473,10 @@ def _bitget_protective_count(exchange: Any) -> int:
         if isinstance(info, Mapping) and (info.get("planType") or info.get("type") == "tpsl"):
             count += 1
     return count
+
+
+def _blofin_protective_count(exchange: Any) -> int:
+    return sum(1 for entry in exchange.algo.values() if _BLOFIN.is_protection(entry))
 
 
 PROTECTED_VENUES = (
@@ -505,6 +546,17 @@ PROTECTED_VENUES = (
         seed_flat=_seed_deribit_flat,
         protective_count=_deribit_protective_count,
     ),
+    ProtectedVenue(
+        name="blofin-linear-swap",
+        connect=_connect_blofin,
+        instrument=_BLOFIN.BTC_USDT_SWAP,
+        position_id=_BLOFIN.POSITION_ID,
+        take_profit_price="35000",
+        stop_loss_price="28000",
+        seed_open=_seed_blofin_open,
+        seed_flat=_seed_blofin_flat,
+        protective_count=_blofin_protective_count,
+    ),
 )
 
 ORDER_TYPE_VENUES = (
@@ -538,6 +590,11 @@ ORDER_TYPE_VENUES = (
         name="deribit-linear-swap",
         connect=lambda mp: _connect_deribit(mp, frozenset()),
         instrument=_DERIBIT.BTC_USDC_SWAP,
+    ),
+    OrderTypeVenue(
+        name="blofin-linear-swap",
+        connect=lambda mp: _connect_blofin(mp, frozenset()),
+        instrument=_BLOFIN.BTC_USDT_SWAP,
     ),
 )
 

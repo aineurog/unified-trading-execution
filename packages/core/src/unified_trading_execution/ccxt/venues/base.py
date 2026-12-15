@@ -16,7 +16,7 @@ free of a construction cycle.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -247,6 +247,29 @@ class VenueBehavior:
         ``fetch_positions`` stays authoritative.
         """
         return True
+
+    def supports_fill_stream(self) -> bool:
+        """Whether the venue exposes a private trade channel for fills.
+
+        The default is True. A venue with no ``watch_my_trades`` equivalent —
+        whose fills only exist inside order lifecycle events or the REST
+        fills ledger — overrides this to False; the fills channel is then
+        not required and not subscribed, and REST ``fetch_fills`` plus order
+        stream events stay authoritative.
+        """
+        return True
+
+    def order_stream_watches(
+        self, client: Any
+    ) -> tuple[tuple[str, Callable[[], Awaitable[Any]]], ...]:
+        """Return extra private order channels beyond the default orders watch.
+
+        Each entry is a ``(channel name, watch callable)`` pair handled by the
+        shared order payload translator. A venue whose trigger or algo orders
+        publish on a separate channel — for example BloFin ``orders-algo`` —
+        overrides this so those lifecycle events reach the same order mirror.
+        """
+        return ()
 
     def position_protection_capability(
         self, instrument: Instrument

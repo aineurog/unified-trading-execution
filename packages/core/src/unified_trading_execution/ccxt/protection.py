@@ -1223,3 +1223,160 @@ def _deribit_basis(value: object) -> TrailingBasis | None:
     if not isinstance(value, str):
         return None
     return _DERIBIT_TRIGGER_BASES.get(value.strip())
+
+
+# ---------------------------------------------------------------------------
+# BloFin linear swap position protection (owned algo trigger legs)
+# ---------------------------------------------------------------------------
+#
+# BloFin has no position TPSL object the adapter reads back; protection is
+# two owned reduce only market on trigger algo orders per position, placed
+# through the ``stopLossPrice``/``takeProfitPrice`` order params which CCXT
+# routes to ``trade/order-algo`` as ``orderType=trigger``. The venue reports
+# both legs identically — there is no stop versus take profit order type —
+# so ownership and side live only in the deterministic ``ute<hash>`` client
+# id, which the algo listings and streams echo verbatim.
+
+_BLOFIN_PROTECTION_ID_PATTERN = re.compile(
+    rf"^{_PROTECTION_ID_PREFIX}[0-9a-f]{{{_POSITION_HASH_CHARS}}}"
+    rf"[ts][0-9a-f]{{{_CONTENT_HASH_CHARS}}}$"
+)
+_BLOFIN_BASIS_PRICE_TYPES: dict[TrailingBasis, str] = {
+    TrailingBasis.LAST: "last",
+    TrailingBasis.MARK: "mark",
+}
+_BLOFIN_PRICE_TYPE_BASES: dict[str, TrailingBasis] = {
+    value: key for key, value in _BLOFIN_BASIS_PRICE_TYPES.items()
+}
+_BLOFIN_MASK_TAKE_PROFIT = "t"
+_BLOFIN_MASK_STOP_LOSS = "s"
+_BLOFIN_ID_MASK_INDEX = len(_PROTECTION_ID_PREFIX) + _POSITION_HASH_CHARS
+_BLOFIN_MARKET_ORDER_PRICES = frozenset({"", "-1", "0", "0.0"})
+
+
+def blofin_protection_client_order_ids(
+    position_id: str,
+    *,
+    take_profit_price: str | None = None,
+    stop_loss_price: str | None = None,
+    take_profit_type: str | None = None,
+    stop_loss_type: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Return the ``clientOrderId`` values for one position's two protective legs.
+
+    Each side gets a deterministic id carrying the position prefix, a side
+    mask, and a hash of that side's trigger content, so an unchanged request
+    stays idempotent and a reprice gets fresh ids. The venue caps
+    ``clientOrderId`` at 32 alphanumeric characters; the 28 character shape
+    fits without truncation.
+    """
+    prefix = _protection_prefix(position_id)
+    take_profit_id = stop_loss_id = None
+    if take_profit_price is not None:
+        content = f"tp={take_profit_price}|tpType={take_profit_type or ''}"
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        take_profit_id = f"{prefix}{_BLOFIN_MASK_TAKE_PROFIT}{digest[:_CONTENT_HASH_CHARS]}"
+    if stop_loss_price is not None:
+        content = f"sl={stop_loss_price}|slType={stop_loss_type or ''}"
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        stop_loss_id = f"{prefix}{_BLOFIN_MASK_STOP_LOSS}{digest[:_CONTENT_HASH_CHARS]}"
+    if take_profit_id is None and stop_loss_id is None:
+        raise ValueError("at least one protective side is required")
+    return take_profit_id, stop_loss_id
+
+
+def blofin_trigger_price_type(basis: TrailingBasis | None) -> str | None:
+    """Return the venue ``triggerPriceType`` for a basis, or ``None`` for the default."""
+    if basis is None:
+        return None
+    price_type = _BLOFIN_BASIS_PRICE_TYPES.get(basis)
+    if price_type is None:
+        raise PlatformError(f"BloFin trigger basis {basis.value!r} is not supported")
+    return price_type
+
+
+def blofin_is_protection_id(candidate: object) -> bool:
+    """Whether a client order id value belongs to the BloFin protection scheme.
+
+    User client ids are UUIDs sent as 32 hex characters, which can never
+    match the ``ute<hash>`` shape, so the pattern alone is sufficient to
+    recognize a leg without knowing its position.
+    """
+    return (
+        isinstance(candidate, str)
+        and _BLOFIN_PROTECTION_ID_PATTERN.fullmatch(candidate) is not None
+    )
+
+
+def is_blofin_protection_entry(entry: Mapping[str, object], *, position_id: str) -> bool:
+    """Whether *entry* is one of the adapter's protective orders for *position_id*."""
+    candidate = entry_client_order_id(entry, exchange_id="blofin")
+    return (
+        blofin_is_protection_id(candidate)
+        and isinstance(candidate, str)
+        and candidate.startswith(_protection_prefix(position_id))
+    )
+
+
+def parse_blofin_protection_entry(entry: Mapping[str, object]) -> ParsedProtection:
+    """Read one owned BloFin protective algo trigger order.
+
+    The side mask inside the deterministic client id says whether the leg is
+    the take profit or the stop loss; the venue reports both as
+    ``orderType=trigger`` with no distinguishing field, so the mask is the
+    only side evidence. ``info.triggerPrice`` carries the trigger and
+    ``info.triggerPriceType`` the basis. Only market on trigger legs are
+    placed, so a resting ``orderPrice`` is rejected.
+    """
+    info = entry.get("info")
+    if not isinstance(info, Mapping):
+        raise PlatformError("BloFin protective order is missing its raw payload")
+
+    candidate = entry_client_order_id(entry, exchange_id="blofin")
+    if not isinstance(candidate, str) or _BLOFIN_PROTECTION_ID_PATTERN.fullmatch(candidate) is None:
+        raise PlatformError(f"BloFin protective order has an unreadable client id: {candidate!r}")
+    mask = candidate[_BLOFIN_ID_MASK_INDEX]
+    if mask not in (_BLOFIN_MASK_TAKE_PROFIT, _BLOFIN_MASK_STOP_LOSS):
+        raise PlatformError(f"BloFin protective order has an unreadable side mask: {candidate!r}")
+
+    raw_type = info.get("orderType")
+    if not isinstance(raw_type, str) or raw_type.strip() != "trigger":
+        raise PlatformError(
+            f"BloFin protective order has unsupported order type {raw_type!r}; "
+            "only market on trigger is supported"
+        )
+    raw_order_price = info.get("orderPrice")
+    if (
+        raw_order_price is not None
+        and str(raw_order_price).strip() not in _BLOFIN_MARKET_ORDER_PRICES
+    ):
+        raise PlatformError(
+            "BloFin protective order uses a limit execution price; "
+            "only market on trigger is supported"
+        )
+
+    raw_price = info.get("triggerPrice")
+    if raw_price in (None, ""):
+        raise PlatformError("BloFin protective order is missing its trigger price")
+    price = _positive_decimal(raw_price, "trigger price")
+    basis = _blofin_basis(info.get("triggerPriceType"))
+    attachment = TpSlAttachment(trigger_price=price)
+    if mask == _BLOFIN_MASK_TAKE_PROFIT:
+        return ParsedProtection(
+            take_profit=attachment,
+            stop_loss=None,
+            take_profit_basis=basis,
+            stop_loss_basis=None,
+        )
+    return ParsedProtection(
+        take_profit=None,
+        stop_loss=attachment,
+        take_profit_basis=None,
+        stop_loss_basis=basis,
+    )
+
+
+def _blofin_basis(value: object) -> TrailingBasis | None:
+    if not isinstance(value, str):
+        return None
+    return _BLOFIN_PRICE_TYPE_BASES.get(value.strip().lower())

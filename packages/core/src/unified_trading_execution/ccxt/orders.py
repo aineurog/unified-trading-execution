@@ -113,6 +113,17 @@ _DERIBIT_TIME_IN_FORCE: dict[OrderType, frozenset[TimeInForce]] = {
     OrderType.STOP_LIMIT: frozenset({TimeInForce.GTC}),
 }
 
+# BloFin trigger orders live in the ``orders-algo`` space as ``orderType``
+# ``trigger`` and carry no time in force; the fired order executes at market
+# or at the resting price, so only GTC is honest for stops. Regular orders
+# express IOC and FOK as the venue ``ioc``/``fok`` order types.
+_BLOFIN_TIME_IN_FORCE: dict[OrderType, frozenset[TimeInForce]] = {
+    OrderType.MARKET: frozenset({TimeInForce.GTC}),
+    OrderType.STOP: frozenset({TimeInForce.GTC}),
+    OrderType.LIMIT: frozenset({TimeInForce.GTC, TimeInForce.IOC, TimeInForce.FOK}),
+    OrderType.STOP_LIMIT: frozenset({TimeInForce.GTC}),
+}
+
 _KRANKEN_STATUS: dict[str, OrderStatus] = {
     "pending": OrderStatus.PENDING,
     "pending_new": OrderStatus.PENDING,
@@ -196,6 +207,22 @@ _DERIVE_STATUS: dict[str, OrderStatus] = {
     "expired": OrderStatus.EXPIRED,
     "rejected": OrderStatus.REJECTED,
     "failed": OrderStatus.REJECTED,
+}
+
+# BloFin reports the raw lifecycle in ``info.state`` on order, algo, and TPSL
+# rows alike: ``live`` while resting, ``filled``/``effective`` at terminal
+# success, ``canceled``/``order_failed`` for the other endings.
+_BLOFIN_STATUS: dict[str, OrderStatus] = {
+    "live": OrderStatus.OPEN,
+    "pending": OrderStatus.OPEN,
+    "partially_filled": OrderStatus.PARTIALLY_FILLED,
+    "filled": OrderStatus.FILLED,
+    "effective": OrderStatus.FILLED,
+    "canceled": OrderStatus.CANCELLED,
+    "cancelled": OrderStatus.CANCELLED,
+    "expired": OrderStatus.EXPIRED,
+    "order_failed": OrderStatus.REJECTED,
+    "rejected": OrderStatus.REJECTED,
 }
 
 # Deribit reports the raw lifecycle in ``info.order_state``: ``open`` and
@@ -475,6 +502,37 @@ def from_deribit_client_order_id(candidate: str) -> str:
     return candidate
 
 
+def to_blofin_client_order_id(client_order_id: str) -> str:
+    """Return a BloFin accepted ``clientOrderId`` for a unified client order ID.
+
+    BloFin echoes ``clientOrderId`` verbatim on orders, algo orders, and
+    streams, but caps it at 32 alphanumeric characters. A dashed or plain
+    UUID is sent as its 32 lowercase hex characters — reversible so a venue
+    echo joins back to the stored record after a restart. Free text is
+    rejected rather than truncated, because truncation would break the round
+    trip on restart.
+    """
+    if _UUID_DASHED.fullmatch(client_order_id) or _UUID_PLAIN.fullmatch(client_order_id):
+        return client_order_id.replace("-", "").lower()
+    raise InvalidOrderError(
+        "BloFin client_order_id must be a UUID; BloFin accepts at most 32 "
+        "alphanumeric characters and the adapter never truncates an identifier"
+    )
+
+
+def from_blofin_client_order_id(candidate: str) -> str:
+    """Return the unified form of a BloFin ``clientOrderId``.
+
+    A 32 character hex value is rewritten as the dashed UUID core issued, so a
+    venue echo joins back to the stored record. Anything else — including the
+    adapter's own ``ute<hash>`` protection ids — is left verbatim.
+    """
+    if _OKX_HEX.fullmatch(candidate):
+        text = candidate.lower()
+        return f"{text[0:8]}-{text[8:12]}-{text[12:16]}-{text[16:20]}-{text[20:32]}"
+    return candidate
+
+
 def to_venue_client_order_id(exchange_id: str, client_order_id: str) -> str:
     """Return the client order ID shape the profile's venue accepts."""
     if exchange_id == "kraken":
@@ -491,6 +549,8 @@ def to_venue_client_order_id(exchange_id: str, client_order_id: str) -> str:
         return to_derive_client_order_id(client_order_id)
     if exchange_id == "deribit":
         return to_deribit_client_order_id(client_order_id)
+    if exchange_id == "blofin":
+        return to_blofin_client_order_id(client_order_id)
     raise UnsupportedProfileError(
         f"CCXT client order ID mapping is not certified for {exchange_id!r}"
     )
@@ -593,6 +653,21 @@ def entry_client_order_id(
                     return from_bingx_client_order_id(raw_id.strip())
         return None
 
+    if exchange_id == "blofin":
+        # BloFin echoes ``clientOrderId`` on regular, algo, and TPSL rows and
+        # stream pushes alike; an empty string means the venue assigned none.
+        # The amend reply and the TPSL cancel reply omit it, so those reads
+        # fall through to the listings instead.
+        candidate = entry.get("clientOrderId")
+        if isinstance(candidate, str) and candidate.strip():
+            return from_blofin_client_order_id(candidate.strip())
+        info = entry.get("info")
+        if isinstance(info, Mapping):
+            raw_id = info.get("clientOrderId")
+            if isinstance(raw_id, str) and raw_id.strip():
+                return from_blofin_client_order_id(raw_id.strip())
+        return None
+
     if isinstance(candidate, str) and candidate.strip():
         return candidate
     if isinstance(info, Mapping):
@@ -614,7 +689,7 @@ def is_same_client_order_id(
     """
     if not isinstance(candidate, str):
         return False
-    if exchange_id in ("okx", "bitget", "bingx", "derive", "deribit"):
+    if exchange_id in ("okx", "bitget", "bingx", "derive", "deribit", "blofin"):
         return _okx_id_key(candidate) == _okx_id_key(expected)
     if exchange_id == "gate":
         return _gate_id_key(candidate) == _gate_id_key(expected)
@@ -691,6 +766,14 @@ def build_order_request(
         )
     if exchange_id == "deribit":
         return _build_deribit_request(
+            order,
+            symbol=symbol,
+            amount=amount,
+            price=price,
+            stop_price=stop_price,
+        )
+    if exchange_id == "blofin":
+        return _build_blofin_request(
             order,
             symbol=symbol,
             amount=amount,
@@ -1139,6 +1222,82 @@ def _build_deribit_request(
     )
 
 
+def _build_blofin_request(
+    order: UnifiedOrder,
+    *,
+    symbol: str,
+    amount: str,
+    price: str | None,
+    stop_price: str | None,
+) -> CcxtOrderRequest:
+    client_order_id = order.client_order_id
+    if client_order_id is None:
+        raise InvalidOrderError("Core must assign client_order_id before CCXT order placement")
+    if order.position_id is not None:
+        raise UnsupportedOrderTypeError(
+            "BloFin linear swap order placement cannot target a position_id; "
+            "the profile is certified for net position mode"
+        )
+    if order.take_profit is not None or order.stop_loss is not None:
+        raise UnsupportedOrderTypeError(
+            "BloFin order level take_profit/stop_loss attachments are not certified"
+        )
+
+    supported = _BLOFIN_TIME_IN_FORCE[order.order_type]
+    if order.time_in_force not in supported:
+        raise UnsupportedOrderTypeError(
+            f"BloFin linear swap {order.order_type.value} orders do not support "
+            f"time_in_force={order.time_in_force.value}"
+        )
+
+    params: dict[str, object] = {"clientOrderId": to_blofin_client_order_id(client_order_id)}
+    trigger = order.order_type in (OrderType.STOP, OrderType.STOP_LIMIT)
+    if trigger:
+        if stop_price is None:
+            raise InvalidOrderError("stop_price is required for stop orders")
+        # CCXT routes ``triggerPrice`` to the ``orders-algo`` endpoint as
+        # ``orderType=trigger``; a market stop sends ``orderPrice=-1`` and a
+        # stop limit carries the resting price in ``orderPrice``.
+        params["triggerPrice"] = stop_price
+    if order.reduce_only:
+        params["reduceOnly"] = True
+
+    if order.order_type in (OrderType.MARKET, OrderType.STOP):
+        ccxt_type = "market"
+        ccxt_price = None
+    elif order.order_type is OrderType.STOP_LIMIT:
+        if price is None:
+            raise InvalidOrderError("price is required for limit orders")
+        ccxt_type = "limit"
+        ccxt_price = price
+    elif order.time_in_force is TimeInForce.IOC:
+        # CCXT only maps IOC onto market orders; a limit IOC is expressed as
+        # the venue ``ioc`` order type so it cannot silently rest as GTC.
+        if price is None:
+            raise InvalidOrderError("price is required for limit orders")
+        ccxt_type = "ioc"
+        ccxt_price = price
+    elif order.time_in_force is TimeInForce.FOK:
+        if price is None:
+            raise InvalidOrderError("price is required for limit orders")
+        ccxt_type = "fok"
+        ccxt_price = price
+    else:
+        if price is None:
+            raise InvalidOrderError("price is required for limit orders")
+        ccxt_type = "limit"
+        ccxt_price = price
+
+    return CcxtOrderRequest(
+        symbol=symbol,
+        order_type=ccxt_type,
+        side="buy" if order.side is OrderSide.BUY else "sell",
+        amount=amount,
+        price=ccxt_price,
+        params=params,
+    )
+
+
 def parse_order_result(
     entry: Mapping[str, object],
     *,
@@ -1233,6 +1392,10 @@ def map_order_status(
             raw_status = info.get("order_state")
             if isinstance(raw_status, str) and raw_status.strip():
                 return _map_status_text(raw_status, _DERIBIT_STATUS, source="Deribit")
+        elif exchange_id == "blofin":
+            raw_status = info.get("state")
+            if isinstance(raw_status, str) and raw_status.strip():
+                return _map_status_text(raw_status, _BLOFIN_STATUS, source="BloFin")
         else:
             raw_status = info.get("status")
             if raw_status is not None:
@@ -1297,11 +1460,13 @@ def _require_supported_profile(
         return
     if exchange_id == "deribit" and market_type is CcxtMarketType.SWAP and subtype == "linear":
         return
+    if exchange_id == "blofin" and market_type is CcxtMarketType.SWAP and subtype == "linear":
+        return
     raise UnsupportedProfileError(
         "CCXT order mapping is certified only for Kraken spot, OKX linear swaps, "
         f"Bitget linear swaps, Gate linear swaps, BingX linear swaps, Derive "
-        f"linear swaps, and Deribit linear swaps; refusing {exchange_id!r} "
-        f"{market_type.value} subtype {subtype!r}"
+        f"linear swaps, Deribit linear swaps, and BloFin linear swaps; refusing "
+        f"{exchange_id!r} {market_type.value} subtype {subtype!r}"
     )
 
 
