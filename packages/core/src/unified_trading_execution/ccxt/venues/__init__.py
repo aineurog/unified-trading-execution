@@ -28,6 +28,7 @@ from unified_trading_execution.ccxt.venues.derive import DeriveLinearSwapBehavio
 from unified_trading_execution.ccxt.venues.gate import GateLinearSwapBehavior
 from unified_trading_execution.ccxt.venues.kraken import KrakenSpotBehavior
 from unified_trading_execution.ccxt.venues.okx import OkxLinearSwapBehavior
+from unified_trading_execution.ccxt.venues.woofipro import WoofiProLinearSwapBehavior
 
 if TYPE_CHECKING:
     from unified_trading_execution.ccxt.adapter import CcxtAdapter
@@ -55,6 +56,9 @@ VENUE_BEHAVIORS: Mapping[ExchangeProfileKey, type[VenueBehavior]] = {
     ExchangeProfileKey(
         "blofin", CcxtMarketType.SWAP, "linear", CcxtEnvironment.DEMO
     ): BlofinLinearSwapBehavior,
+    ExchangeProfileKey(
+        "woofipro", CcxtMarketType.SWAP, "linear", CcxtEnvironment.SANDBOX
+    ): WoofiProLinearSwapBehavior,
 }
 
 

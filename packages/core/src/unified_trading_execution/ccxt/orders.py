@@ -243,6 +243,30 @@ _DERIBIT_STATUS: dict[str, OrderStatus] = {
     "rejected": OrderStatus.REJECTED,
 }
 
+# Orderly (WOOFi Pro) reports regular orders in ``info.status`` (``NEW``,
+# ``FILLED``, ``CANCELLED``, ``PARTIALLY_FILLED``) and algo orders in
+# ``info.algo_status``/``algoStatus`` (``NEW``, ``TRIGGERED``, ``FILLED``,
+# ``CANCELLED``, ``CANCEL_SENT``, ``FAIL*``). ``TRIGGERED`` is the in-place
+# fire transition — the condition hit and the child order now owns execution,
+# so the parent reports a terminal-ish state once its children resolve.
+_WOOFI_STATUS: dict[str, OrderStatus] = {
+    "new": OrderStatus.OPEN,
+    "open": OrderStatus.OPEN,
+    "pending": OrderStatus.PENDING,
+    "triggered": OrderStatus.OPEN,
+    "cancel_sent": OrderStatus.OPEN,
+    "partially_filled": OrderStatus.PARTIALLY_FILLED,
+    "partial_fill": OrderStatus.PARTIALLY_FILLED,
+    "filled": OrderStatus.FILLED,
+    "cancelled": OrderStatus.CANCELLED,
+    "canceled": OrderStatus.CANCELLED,
+    "expired": OrderStatus.EXPIRED,
+    "fail": OrderStatus.REJECTED,
+    "fail_trigger": OrderStatus.REJECTED,
+    "fail_execute": OrderStatus.REJECTED,
+    "rejected": OrderStatus.REJECTED,
+}
+
 # Bitget collapses every partial fill into unified ``open`` just like OKX, so
 # the venue's own status field is read first. ``not_trigger`` is a live plan
 # order waiting for its trigger; ``triggered`` means the plan fired and its
@@ -533,6 +557,36 @@ def from_blofin_client_order_id(candidate: str) -> str:
     return candidate
 
 
+def to_woofipro_client_order_id(client_order_id: str) -> str:
+    """Return a WOOFi Pro (Orderly) accepted ``client_order_id``.
+
+    Orderly echoes ``client_order_id`` verbatim on regular orders, algo
+    orders, and stream pushes. A dashed or plain UUID is sent as its 32
+    lowercase hex characters — reversible so a venue echo joins back to the
+    stored record after a restart. Free text is rejected rather than
+    truncated, because truncation would break the round trip on restart.
+    """
+    if _UUID_DASHED.fullmatch(client_order_id) or _UUID_PLAIN.fullmatch(client_order_id):
+        return client_order_id.replace("-", "").lower()
+    raise InvalidOrderError(
+        "WOOFi Pro client_order_id must be a UUID; Orderly ``client_order_id`` "
+        "accepts alphanumeric text and the adapter never truncates an identifier"
+    )
+
+
+def from_woofipro_client_order_id(candidate: str) -> str:
+    """Return the unified form of an Orderly ``client_order_id``.
+
+    A 32 character hex value is rewritten as the dashed UUID core issued, so a
+    venue echo joins back to the stored record. Anything else — including the
+    adapter's own ``ute<hash>`` protection ids — is left verbatim.
+    """
+    if _OKX_HEX.fullmatch(candidate):
+        text = candidate.lower()
+        return f"{text[0:8]}-{text[8:12]}-{text[12:16]}-{text[16:20]}-{text[20:32]}"
+    return candidate
+
+
 def to_venue_client_order_id(exchange_id: str, client_order_id: str) -> str:
     """Return the client order ID shape the profile's venue accepts."""
     if exchange_id == "kraken":
@@ -551,6 +605,8 @@ def to_venue_client_order_id(exchange_id: str, client_order_id: str) -> str:
         return to_deribit_client_order_id(client_order_id)
     if exchange_id == "blofin":
         return to_blofin_client_order_id(client_order_id)
+    if exchange_id == "woofipro":
+        return to_woofipro_client_order_id(client_order_id)
     raise UnsupportedProfileError(
         f"CCXT client order ID mapping is not certified for {exchange_id!r}"
     )
@@ -668,6 +724,21 @@ def entry_client_order_id(
                 return from_blofin_client_order_id(raw_id.strip())
         return None
 
+    if exchange_id == "woofipro":
+        # Orderly echoes ``clientOrderId`` (camelCase) on regular order rows
+        # and ``client_order_id`` (snake_case) inside algo order rows; an
+        # empty string means the venue assigned none.
+        candidate = entry.get("clientOrderId")
+        if isinstance(candidate, str) and candidate.strip():
+            return from_woofipro_client_order_id(candidate.strip())
+        info = entry.get("info")
+        if isinstance(info, Mapping):
+            for key in ("clientOrderId", "client_order_id"):
+                raw_id = info.get(key)
+                if isinstance(raw_id, str) and raw_id.strip():
+                    return from_woofipro_client_order_id(raw_id.strip())
+        return None
+
     if isinstance(candidate, str) and candidate.strip():
         return candidate
     if isinstance(info, Mapping):
@@ -689,7 +760,7 @@ def is_same_client_order_id(
     """
     if not isinstance(candidate, str):
         return False
-    if exchange_id in ("okx", "bitget", "bingx", "derive", "deribit", "blofin"):
+    if exchange_id in ("okx", "bitget", "bingx", "derive", "deribit", "blofin", "woofipro"):
         return _okx_id_key(candidate) == _okx_id_key(expected)
     if exchange_id == "gate":
         return _gate_id_key(candidate) == _gate_id_key(expected)
@@ -1396,6 +1467,15 @@ def map_order_status(
             raw_status = info.get("state")
             if isinstance(raw_status, str) and raw_status.strip():
                 return _map_status_text(raw_status, _BLOFIN_STATUS, source="BloFin")
+        elif exchange_id == "woofipro":
+            raw_status = (
+                info.get("algo_status")
+                or info.get("algoStatus")
+                or info.get("root_algo_status")
+                or info.get("status")
+            )
+            if raw_status is not None and raw_status != "":
+                return _map_status_text(raw_status, _WOOFI_STATUS, source="WOOFi Pro")
         else:
             raw_status = info.get("status")
             if raw_status is not None:

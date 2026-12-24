@@ -70,6 +70,7 @@ _BINGX = _load_test_module("test_bingx_adapter")
 _DERIVE = _load_test_module("test_derive_adapter")
 _DERIBIT = _load_test_module("test_deribit_adapter")
 _BLOFIN = _load_test_module("test_blofin_adapter")
+_WOOFI = _load_test_module("test_woofipro_adapter")
 
 SWAP = CcxtMarketType.SWAP
 DEMO = CcxtEnvironment.DEMO
@@ -89,6 +90,7 @@ BINGX_KEY = ExchangeProfileKey("bingx", SWAP, "linear", DEMO)
 DERIVE_KEY = ExchangeProfileKey("derive", SWAP, "linear", SANDBOX)
 DERIBIT_KEY = ExchangeProfileKey("deribit", SWAP, "linear", SANDBOX)
 BLOFIN_KEY = ExchangeProfileKey("blofin", SWAP, "linear", DEMO)
+WOOFI_KEY = ExchangeProfileKey("woofipro", SWAP, "linear", SANDBOX)
 
 
 def _registry_for(key: ExchangeProfileKey) -> CcxtProfileRegistry:
@@ -381,6 +383,33 @@ async def _connect_blofin(
     return adapter, recording.instances[0]
 
 
+async def _connect_woofipro(
+    monkeypatch: pytest.MonkeyPatch,
+    capabilities: frozenset[ProfileCapability],
+) -> tuple[CcxtAdapter, Any]:
+    recording = _WOOFI.RecordingFactory()
+    monkeypatch.setattr(ccxt_async, "woofipro", recording)
+    registry = CcxtProfileRegistry(
+        (
+            ProfileCertification(
+                key=WOOFI_KEY,
+                status=CertificationStatus.MOCK_TESTED,
+                capabilities=frozenset(capabilities),
+            ),
+        )
+    )
+    config = CcxtConfig(
+        "woofipro",
+        market_type=SWAP,
+        subtype="linear",
+        environment=SANDBOX,
+        account_mode="net",
+    )
+    adapter = CcxtAdapter(config, profile_registry=registry)
+    await adapter.connect()
+    return adapter, recording.instances[0]
+
+
 async def _connect_kraken(monkeypatch: pytest.MonkeyPatch) -> tuple[CcxtAdapter, Any]:
     adapter = await _CAPS.connected(monkeypatch, market=_CAPS.SPOT_MARKET)
     return adapter, None
@@ -440,6 +469,18 @@ def _seed_blofin_open(exchange: Any) -> None:
 
 def _seed_blofin_flat(exchange: Any) -> None:
     exchange.positions = [_BLOFIN.make_position(positions="0", contracts=0.0, side=None)]
+
+
+def _seed_woofipro_open(exchange: Any) -> None:
+    exchange.positions = [_WOOFI.make_position()]
+
+
+def _seed_woofipro_flat(exchange: Any) -> None:
+    exchange.positions = [_WOOFI.make_position(contracts=0.0, side=None)]
+
+
+def _woofipro_protective_count(exchange: Any) -> int:
+    return sum(1 for row in exchange.algo.values() if _WOOFI.is_protection(row))
 
 
 def _bingx_protective_count(exchange: Any) -> int:
@@ -557,6 +598,17 @@ PROTECTED_VENUES = (
         seed_flat=_seed_blofin_flat,
         protective_count=_blofin_protective_count,
     ),
+    ProtectedVenue(
+        name="woofipro-linear-swap",
+        connect=_connect_woofipro,
+        instrument=_WOOFI.BTC_USDC_SWAP,
+        position_id=_WOOFI.POSITION_ID,
+        take_profit_price="35000",
+        stop_loss_price="28000",
+        seed_open=_seed_woofipro_open,
+        seed_flat=_seed_woofipro_flat,
+        protective_count=_woofipro_protective_count,
+    ),
 )
 
 ORDER_TYPE_VENUES = (
@@ -595,6 +647,11 @@ ORDER_TYPE_VENUES = (
         name="blofin-linear-swap",
         connect=lambda mp: _connect_blofin(mp, frozenset()),
         instrument=_BLOFIN.BTC_USDT_SWAP,
+    ),
+    OrderTypeVenue(
+        name="woofipro-linear-swap",
+        connect=lambda mp: _connect_woofipro(mp, frozenset()),
+        instrument=_WOOFI.BTC_USDC_SWAP,
     ),
 )
 
