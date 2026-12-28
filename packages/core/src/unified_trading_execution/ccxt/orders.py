@@ -15,6 +15,7 @@ through the centralized string based ``Decimal`` path.
 from __future__ import annotations
 
 import base64
+import hashlib
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -241,6 +242,33 @@ _DERIBIT_STATUS: dict[str, OrderStatus] = {
     "canceled": OrderStatus.CANCELLED,
     "expired": OrderStatus.EXPIRED,
     "rejected": OrderStatus.REJECTED,
+}
+
+# GRVT trigger orders carry no time in force of their own; the venue accepts
+# GTT/IOC/FOK on the spawned order and only GTC was verified resting, so stops
+# declare GTC only. Market orders are taker only on the venue — GTC maps to
+# the default GTT the venue treats as immediate for ``is_market`` orders.
+_GRVT_TIME_IN_FORCE: dict[OrderType, frozenset[TimeInForce]] = {
+    OrderType.MARKET: frozenset({TimeInForce.GTC, TimeInForce.IOC, TimeInForce.FOK}),
+    OrderType.LIMIT: frozenset({TimeInForce.GTC, TimeInForce.IOC, TimeInForce.FOK}),
+    OrderType.STOP: frozenset({TimeInForce.GTC}),
+    OrderType.STOP_LIMIT: frozenset({TimeInForce.GTC}),
+}
+
+# GRVT reports the raw lifecycle in ``info.state.status``: ``PENDING`` for a
+# resting trigger that has not reached the book, ``OPEN`` for a working book
+# order, ``FILLED``/``CANCELLED``/``REJECTED`` terminal. Canceled algo rows in
+# ``order_history`` carry the degenerate ``UNSPECIFIED`` state with empty
+# per-leg arrays — the only UNSPECIFIED rows observed are canceled triggers.
+_GRVT_STATUS: dict[str, OrderStatus] = {
+    "pending": OrderStatus.PENDING,
+    "open": OrderStatus.OPEN,
+    "filled": OrderStatus.FILLED,
+    "cancelled": OrderStatus.CANCELLED,
+    "canceled": OrderStatus.CANCELLED,
+    "rejected": OrderStatus.REJECTED,
+    "expired": OrderStatus.EXPIRED,
+    "unspecified": OrderStatus.CANCELLED,
 }
 
 # Orderly (WOOFi Pro) reports regular orders in ``info.status`` (``NEW``,
@@ -587,6 +615,52 @@ def from_woofipro_client_order_id(candidate: str) -> str:
     return candidate
 
 
+_GRVT_CID_MAX = 2**64 - 1
+# Order ids stay below ``2**63`` so position protection legs can own the
+# upper half of the uint64 space and be recognized by magnitude alone —
+# the venue rejects ``close_position`` orders from API clients (error 2117),
+# so protection is expressed as sized reduce only trigger legs whose
+# deterministic ids carry the high bit.
+_GRVT_ORDER_CID_MASK = 2**63 - 1
+
+
+def to_grvt_client_order_id(client_order_id: str) -> str:
+    """Return a GRVT accepted ``client_order_id`` for a unified client order ID.
+
+    GRVT accepts numeric client order ids only and normalizes them into the
+    uint64 range: values above ``2**64 - 1`` collide into the same bucket as
+    the maximum (verified on testnet — ``--cid-probe``), so a UUID cannot be
+    carried reversibly. A dashed or plain UUID is therefore sent as the
+    decimal form of the first 63 bits of its SHA-256 — deterministic and
+    collision safe, but one way, and always below ``2**63`` so it can never
+    be mistaken for a protection leg id. The venue behavior keeps the
+    reverse map for reads inside the session; after a restart an order
+    re-keys to its numeric venue id, which stays self consistent. A numeric
+    id already in range passes through so re-keyed records keep working.
+    """
+    if _UUID_DASHED.fullmatch(client_order_id) or _UUID_PLAIN.fullmatch(client_order_id):
+        digest = hashlib.sha256(client_order_id.replace("-", "").lower().encode("ascii")).digest()
+        return str(int.from_bytes(digest[:8], "big") & _GRVT_ORDER_CID_MASK)
+    if client_order_id.isdigit() and int(client_order_id) <= _GRVT_CID_MAX:
+        return str(int(client_order_id))
+    raise InvalidOrderError(
+        "GRVT client_order_id must be a UUID or a uint64 decimal; GRVT accepts "
+        "numeric text in the uint64 range only and the adapter never truncates "
+        "an identifier"
+    )
+
+
+def from_grvt_client_order_id(candidate: str) -> str:
+    """Return the unified form of a GRVT ``client_order_id``.
+
+    The venue id is a uint64 decimal and cannot encode the 128 bit unified
+    UUID, so the venue value is kept verbatim — it is itself a valid client
+    order id. The venue behavior substitutes the UUID for ids it placed
+    during the session.
+    """
+    return candidate
+
+
 def to_venue_client_order_id(exchange_id: str, client_order_id: str) -> str:
     """Return the client order ID shape the profile's venue accepts."""
     if exchange_id == "kraken":
@@ -607,6 +681,8 @@ def to_venue_client_order_id(exchange_id: str, client_order_id: str) -> str:
         return to_blofin_client_order_id(client_order_id)
     if exchange_id == "woofipro":
         return to_woofipro_client_order_id(client_order_id)
+    if exchange_id == "grvt":
+        return to_grvt_client_order_id(client_order_id)
     raise UnsupportedProfileError(
         f"CCXT client order ID mapping is not certified for {exchange_id!r}"
     )
@@ -739,6 +815,27 @@ def entry_client_order_id(
                     return from_woofipro_client_order_id(raw_id.strip())
         return None
 
+    if exchange_id == "grvt":
+        # GRVT echoes the id as ``metadata.client_order_id`` on order rows
+        # (unified ``clientOrderId`` is populated from it) and as
+        # ``client_order_id`` on fill rows; every shape is a uint64 decimal
+        # kept verbatim — the venue cannot carry the 128 bit unified id.
+        candidate = entry.get("clientOrderId")
+        if isinstance(candidate, str) and candidate.strip():
+            return from_grvt_client_order_id(candidate.strip())
+        info = entry.get("info")
+        if isinstance(info, Mapping):
+            for key in ("client_order_id", "clientOrderId"):
+                raw_id = info.get(key)
+                if isinstance(raw_id, str) and raw_id.strip():
+                    return from_grvt_client_order_id(raw_id.strip())
+            metadata = info.get("metadata")
+            if isinstance(metadata, Mapping):
+                raw_id = metadata.get("client_order_id")
+                if isinstance(raw_id, str) and raw_id.strip():
+                    return from_grvt_client_order_id(raw_id.strip())
+        return None
+
     if isinstance(candidate, str) and candidate.strip():
         return candidate
     if isinstance(info, Mapping):
@@ -760,6 +857,13 @@ def is_same_client_order_id(
     """
     if not isinstance(candidate, str):
         return False
+    if exchange_id == "grvt":
+        # The venue id is the uint64 encoding of the unified id; compare in
+        # venue space so a numeric echo matches the UUID that produced it.
+        try:
+            return candidate.strip() == to_grvt_client_order_id(expected)
+        except InvalidOrderError:
+            return candidate == expected
     if exchange_id in ("okx", "bitget", "bingx", "derive", "deribit", "blofin", "woofipro"):
         return _okx_id_key(candidate) == _okx_id_key(expected)
     if exchange_id == "gate":
@@ -845,6 +949,14 @@ def build_order_request(
         )
     if exchange_id == "blofin":
         return _build_blofin_request(
+            order,
+            symbol=symbol,
+            amount=amount,
+            price=price,
+            stop_price=stop_price,
+        )
+    if exchange_id == "grvt":
+        return _build_grvt_request(
             order,
             symbol=symbol,
             amount=amount,
@@ -1369,6 +1481,69 @@ def _build_blofin_request(
     )
 
 
+def _build_grvt_request(
+    order: UnifiedOrder,
+    *,
+    symbol: str,
+    amount: str,
+    price: str | None,
+    stop_price: str | None,
+) -> CcxtOrderRequest:
+    client_order_id = order.client_order_id
+    if client_order_id is None:
+        raise InvalidOrderError("Core must assign client_order_id before CCXT order placement")
+    if order.position_id is not None:
+        raise UnsupportedOrderTypeError(
+            "GRVT linear swap order placement cannot target a position_id; "
+            "the profile is certified for net position mode"
+        )
+    if order.take_profit is not None or order.stop_loss is not None:
+        raise UnsupportedOrderTypeError(
+            "GRVT order level take_profit/stop_loss attachments are not certified"
+        )
+
+    supported = _GRVT_TIME_IN_FORCE[order.order_type]
+    if order.time_in_force not in supported:
+        raise UnsupportedOrderTypeError(
+            f"GRVT linear swap {order.order_type.value} orders do not support "
+            f"time_in_force={order.time_in_force.value}"
+        )
+
+    params: dict[str, object] = {"clientOrderId": to_grvt_client_order_id(client_order_id)}
+    is_trigger = order.order_type in (OrderType.STOP, OrderType.STOP_LIMIT)
+    if is_trigger:
+        if stop_price is None:
+            raise InvalidOrderError("stop_price is required for stop orders")
+        params["triggerPrice"] = stop_price
+        # GRVT trigger types are position relative: ``ascending`` on a buy
+        # and ``descending`` on a sell both select ``STOP_LOSS``, which is
+        # the venue's name for "trigger on the adverse side". A buy stop
+        # fires when price rises, a sell stop when it falls.
+        params["triggerDirection"] = "ascending" if order.side is OrderSide.BUY else "descending"
+    elif order.time_in_force is not TimeInForce.GTC:
+        params["timeInForce"] = order.time_in_force.value
+    if order.reduce_only:
+        params["reduceOnly"] = True
+
+    if order.order_type in (OrderType.MARKET, OrderType.STOP):
+        ccxt_type = "market"
+        ccxt_price = None
+    else:
+        if price is None:
+            raise InvalidOrderError("price is required for limit orders")
+        ccxt_type = "limit"
+        ccxt_price = price
+
+    return CcxtOrderRequest(
+        symbol=symbol,
+        order_type=ccxt_type,
+        side="buy" if order.side is OrderSide.BUY else "sell",
+        amount=amount,
+        price=ccxt_price,
+        params=params,
+    )
+
+
 def parse_order_result(
     entry: Mapping[str, object],
     *,
@@ -1476,6 +1651,12 @@ def map_order_status(
             )
             if raw_status is not None and raw_status != "":
                 return _map_status_text(raw_status, _WOOFI_STATUS, source="WOOFi Pro")
+        elif exchange_id == "grvt":
+            raw_state = info.get("state")
+            if isinstance(raw_state, Mapping):
+                raw_status = raw_state.get("status")
+                if isinstance(raw_status, str) and raw_status.strip():
+                    return _map_status_text(raw_status, _GRVT_STATUS, source="GRVT")
         else:
             raw_status = info.get("status")
             if raw_status is not None:
@@ -1542,11 +1723,13 @@ def _require_supported_profile(
         return
     if exchange_id == "blofin" and market_type is CcxtMarketType.SWAP and subtype == "linear":
         return
+    if exchange_id == "grvt" and market_type is CcxtMarketType.SWAP and subtype == "linear":
+        return
     raise UnsupportedProfileError(
         "CCXT order mapping is certified only for Kraken spot, OKX linear swaps, "
         f"Bitget linear swaps, Gate linear swaps, BingX linear swaps, Derive "
-        f"linear swaps, Deribit linear swaps, and BloFin linear swaps; refusing "
-        f"{exchange_id!r} {market_type.value} subtype {subtype!r}"
+        f"linear swaps, Deribit linear swaps, BloFin linear swaps, and GRVT "
+        f"linear swaps; refusing {exchange_id!r} {market_type.value} subtype {subtype!r}"
     )
 
 

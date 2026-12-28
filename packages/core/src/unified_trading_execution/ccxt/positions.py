@@ -210,6 +210,44 @@ def apply_derive_position_identity(position: Position, entry: Mapping[str, objec
     return replace(position, position_id=position_id)
 
 
+def grvt_position_leg_id(entry: Mapping[str, object]) -> str | None:
+    """Return the derived leg id for a GRVT swap position entry, or ``None``.
+
+    GRVT reports no position id; ``event_time`` is a nanosecond update stamp,
+    not an open time, so a leg cannot be lifetime-qualified the way Gate or
+    Bitget legs are. The account is one-way net per instrument per
+    subaccount, so the leg identity is the subaccount id plus the unified
+    symbol; a direction flip keeps the same id so position protection stays
+    attached to the position it protects. The subaccount is read from
+    ``info.sub_account_id``, which the venue reports on every position row.
+    """
+    symbol = entry.get("symbol")
+    if not isinstance(symbol, str) or not symbol.strip():
+        return None
+    info = entry.get("info")
+    subaccount = info.get("sub_account_id") if isinstance(info, Mapping) else None
+    if subaccount is not None and str(subaccount).strip():
+        return f"{subaccount}:{symbol}"
+    return symbol
+
+
+def apply_grvt_position_identity(position: Position, entry: Mapping[str, object]) -> Position:
+    """Return *position* with the GRVT derived leg id and honest open time.
+
+    ``event_time`` is a nanosecond update stamp, so ccxt's ``timestamp`` —
+    and therefore ``opened_at`` — reports the last update, not when the leg
+    opened. The venue exposes no open time, so ``opened_at`` is cleared
+    rather than misreported.
+    """
+    position_id = position.position_id
+    if position_id is None:
+        position_id = grvt_position_leg_id(entry)
+    opened_at = None
+    if position_id == position.position_id and opened_at == position.opened_at:
+        return position
+    return replace(position, position_id=position_id, opened_at=opened_at)
+
+
 def _timestamp_ms_raw(value: object) -> int | None:
     """Return a CCXT millisecond timestamp as ``int``, or ``None``."""
     if value is None or value == "" or isinstance(value, bool):

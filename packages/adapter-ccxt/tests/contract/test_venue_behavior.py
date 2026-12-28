@@ -71,6 +71,7 @@ _DERIVE = _load_test_module("test_derive_adapter")
 _DERIBIT = _load_test_module("test_deribit_adapter")
 _BLOFIN = _load_test_module("test_blofin_adapter")
 _WOOFI = _load_test_module("test_woofipro_adapter")
+_GRVT = _load_test_module("test_grvt_adapter")
 
 SWAP = CcxtMarketType.SWAP
 DEMO = CcxtEnvironment.DEMO
@@ -91,6 +92,7 @@ DERIVE_KEY = ExchangeProfileKey("derive", SWAP, "linear", SANDBOX)
 DERIBIT_KEY = ExchangeProfileKey("deribit", SWAP, "linear", SANDBOX)
 BLOFIN_KEY = ExchangeProfileKey("blofin", SWAP, "linear", DEMO)
 WOOFI_KEY = ExchangeProfileKey("woofipro", SWAP, "linear", SANDBOX)
+GRVT_KEY = ExchangeProfileKey("grvt", SWAP, "linear", SANDBOX)
 
 
 def _registry_for(key: ExchangeProfileKey) -> CcxtProfileRegistry:
@@ -410,6 +412,33 @@ async def _connect_woofipro(
     return adapter, recording.instances[0]
 
 
+async def _connect_grvt(
+    monkeypatch: pytest.MonkeyPatch,
+    capabilities: frozenset[ProfileCapability],
+) -> tuple[CcxtAdapter, Any]:
+    recording = _GRVT.RecordingFactory()
+    monkeypatch.setattr(ccxt_async, "grvt", recording)
+    registry = CcxtProfileRegistry(
+        (
+            ProfileCertification(
+                key=GRVT_KEY,
+                status=CertificationStatus.MOCK_TESTED,
+                capabilities=frozenset(capabilities),
+            ),
+        )
+    )
+    config = CcxtConfig(
+        "grvt",
+        market_type=SWAP,
+        subtype="linear",
+        environment=SANDBOX,
+        account_mode="net",
+    )
+    adapter = CcxtAdapter(config, profile_registry=registry)
+    await adapter.connect()
+    return adapter, recording.instances[0]
+
+
 async def _connect_kraken(monkeypatch: pytest.MonkeyPatch) -> tuple[CcxtAdapter, Any]:
     adapter = await _CAPS.connected(monkeypatch, market=_CAPS.SPOT_MARKET)
     return adapter, None
@@ -477,6 +506,18 @@ def _seed_woofipro_open(exchange: Any) -> None:
 
 def _seed_woofipro_flat(exchange: Any) -> None:
     exchange.positions = [_WOOFI.make_position(contracts=0.0, side=None)]
+
+
+def _seed_grvt_open(exchange: Any) -> None:
+    exchange.positions = [_GRVT.make_position()]
+
+
+def _seed_grvt_flat(exchange: Any) -> None:
+    exchange.positions = [_GRVT.make_position(size="0", contracts=0.0, side=None)]
+
+
+def _grvt_protective_count(exchange: Any) -> int:
+    return sum(1 for entry in exchange.open_orders.values() if _GRVT.is_protection(entry))
 
 
 def _woofipro_protective_count(exchange: Any) -> int:
@@ -609,6 +650,17 @@ PROTECTED_VENUES = (
         seed_flat=_seed_woofipro_flat,
         protective_count=_woofipro_protective_count,
     ),
+    ProtectedVenue(
+        name="grvt-linear-swap",
+        connect=_connect_grvt,
+        instrument=_GRVT.BTC_USDT_SWAP,
+        position_id=_GRVT.POSITION_ID,
+        take_profit_price="35000",
+        stop_loss_price="28000",
+        seed_open=_seed_grvt_open,
+        seed_flat=_seed_grvt_flat,
+        protective_count=_grvt_protective_count,
+    ),
 )
 
 ORDER_TYPE_VENUES = (
@@ -652,6 +704,11 @@ ORDER_TYPE_VENUES = (
         name="woofipro-linear-swap",
         connect=lambda mp: _connect_woofipro(mp, frozenset()),
         instrument=_WOOFI.BTC_USDC_SWAP,
+    ),
+    OrderTypeVenue(
+        name="grvt-linear-swap",
+        connect=lambda mp: _connect_grvt(mp, frozenset()),
+        instrument=_GRVT.BTC_USDT_SWAP,
     ),
 )
 

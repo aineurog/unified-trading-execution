@@ -1380,3 +1380,171 @@ def _blofin_basis(value: object) -> TrailingBasis | None:
     if not isinstance(value, str):
         return None
     return _BLOFIN_PRICE_TYPE_BASES.get(value.strip().lower())
+
+
+# ---------------------------------------------------------------------------
+# GRVT linear swap position protection (native close_position TPSL)
+# ---------------------------------------------------------------------------
+#
+# GRVT has a venue-native position TP/SL: a trigger order whose
+# ``metadata.trigger.tpsl.close_position`` flag is set closes the whole net
+# position on trigger and must be reduce only. The venue reports it on the
+# same ``open_orders``/``order_history`` listings as book orders, in the algo
+# ``0x0103...`` id space, so ownership and side are read straight off the raw
+# payload — no client id is needed to recognize a leg. ``trigger_type`` is
+# position relative (``STOP_LOSS``/``TAKE_PROFIT`` name the protection side
+# regardless of order direction), ``trigger_by`` carries the price basis
+# (``LAST``/``MARK``/``INDEX``), and ``trigger_price`` the trigger. Only
+# market on trigger legs are placed.
+
+_GRVT_BASIS_TRIGGER_BY: dict[TrailingBasis, str] = {
+    TrailingBasis.LAST: "LAST",
+    TrailingBasis.MARK: "MARK",
+}
+_GRVT_TRIGGER_BY_BASES: dict[str, TrailingBasis] = {
+    value: key for key, value in _GRVT_BASIS_TRIGGER_BY.items()
+}
+_GRVT_TRIGGER_TYPES = frozenset({"STOP_LOSS", "TAKE_PROFIT"})
+
+
+def grvt_protection_client_order_ids(
+    position_id: str,
+    *,
+    take_profit_price: str | None = None,
+    stop_loss_price: str | None = None,
+    take_profit_type: str | None = None,
+    stop_loss_type: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Return the numeric ``client_order_id`` values for one position's legs.
+
+    GRVT accepts numeric client order ids only, so the deterministic
+    ``ute<hash>`` shape used by other venues cannot be sent. Each side gets a
+    uint64-range decimal derived from a hash of the position id and that
+    side's trigger content, so an unchanged request stays idempotent and a
+    reprice gets fresh ids. The venue rejects ``close_position`` orders from
+    API clients (error 2117), so legs are sized reduce only triggers; their
+    ids carry the ``2**63`` high bit — order ids from
+    ``to_grvt_client_order_id`` are masked below it — which is what marks a
+    leg as position protection.
+    """
+    take_profit_id = stop_loss_id = None
+    if take_profit_price is not None:
+        content = f"{position_id}|tp={take_profit_price}|tpType={take_profit_type or ''}"
+        take_profit_id = _grvt_protection_cid(content)
+    if stop_loss_price is not None:
+        content = f"{position_id}|sl={stop_loss_price}|slType={stop_loss_type or ''}"
+        stop_loss_id = _grvt_protection_cid(content)
+    if take_profit_id is None and stop_loss_id is None:
+        raise ValueError("at least one protective side is required")
+    return take_profit_id, stop_loss_id
+
+
+def grvt_trigger_price_type(basis: TrailingBasis | None) -> str | None:
+    """Return the venue ``trigger_by`` value for a basis, or ``None`` for the default."""
+    if basis is None:
+        return None
+    trigger_by = _GRVT_BASIS_TRIGGER_BY.get(basis)
+    if trigger_by is None:
+        raise PlatformError(f"GRVT trigger basis {basis.value!r} is not supported")
+    return trigger_by
+
+
+_GRVT_PROTECTION_CID_BASE = 1 << 63
+
+
+def _grvt_protection_cid(content: str) -> str:
+    """Return a deterministic uint64 client id with the protection high bit set."""
+    digest = hashlib.sha256(content.encode()).digest()
+    low = int.from_bytes(digest[:8], "big") & (_GRVT_PROTECTION_CID_BASE - 1)
+    return str(_GRVT_PROTECTION_CID_BASE | low)
+
+
+def grvt_is_protection_entry(entry: Mapping[str, object]) -> bool:
+    """Whether *entry* is a GRVT position protection trigger order.
+
+    The venue rejects ``close_position`` orders from API clients, so legs
+    are sized reduce only triggers whose deterministic client ids carry the
+    ``2**63`` high bit — order ids never reach it. The venue flag is still
+    honored for completeness.
+    """
+    info = entry.get("info")
+    if not isinstance(info, Mapping):
+        return False
+    metadata = info.get("metadata")
+    if not isinstance(metadata, Mapping):
+        return False
+    trigger = metadata.get("trigger")
+    if not isinstance(trigger, Mapping):
+        return False
+    tpsl = trigger.get("tpsl")
+    if not isinstance(tpsl, Mapping):
+        return False
+    if tpsl.get("close_position") is True:
+        return True
+    client_order_id = metadata.get("client_order_id")
+    if isinstance(client_order_id, str) and client_order_id.strip().isdigit():
+        return int(client_order_id) >= _GRVT_PROTECTION_CID_BASE
+    return False
+
+
+def parse_grvt_protection_entry(entry: Mapping[str, object]) -> ParsedProtection:
+    """Read one GRVT protective trigger order.
+
+    ``trigger_type`` names the protection side directly (``STOP_LOSS`` /
+    ``TAKE_PROFIT``), ``tpsl.trigger_price`` carries the trigger and
+    ``tpsl.trigger_by`` the basis. Only market on trigger legs are placed;
+    a non zero ``limit_price`` on the leg is rejected.
+    """
+    info = entry.get("info")
+    if not isinstance(info, Mapping):
+        raise PlatformError("GRVT protective order is missing its raw payload")
+
+    metadata = info.get("metadata")
+    trigger = metadata.get("trigger") if isinstance(metadata, Mapping) else None
+    tpsl = trigger.get("tpsl") if isinstance(trigger, Mapping) else None
+    if not isinstance(tpsl, Mapping):
+        raise PlatformError("GRVT protective order is missing its trigger payload")
+
+    raw_type = trigger.get("trigger_type") if isinstance(trigger, Mapping) else None
+    if not isinstance(raw_type, str) or raw_type.strip().upper() not in _GRVT_TRIGGER_TYPES:
+        raise PlatformError(
+            f"GRVT protective order has unsupported trigger type {raw_type!r}; "
+            "only market on trigger STOP_LOSS and TAKE_PROFIT legs are placed"
+        )
+
+    legs = info.get("legs")
+    if isinstance(legs, list) and legs:
+        first = legs[0]
+        if isinstance(first, Mapping):
+            raw_limit = first.get("limit_price")
+            if raw_limit not in (None, "", "0", "0.0"):
+                raise PlatformError(
+                    "GRVT protective order uses a limit execution price; "
+                    "only market on trigger is supported"
+                )
+
+    raw_price = tpsl.get("trigger_price")
+    if raw_price in (None, ""):
+        raise PlatformError("GRVT protective order is missing its trigger price")
+    price = _positive_decimal(raw_price, "trigger price")
+    basis = _grvt_basis(tpsl.get("trigger_by"))
+    attachment = TpSlAttachment(trigger_price=price)
+    if raw_type.strip().upper() == "TAKE_PROFIT":
+        return ParsedProtection(
+            take_profit=attachment,
+            stop_loss=None,
+            take_profit_basis=basis,
+            stop_loss_basis=None,
+        )
+    return ParsedProtection(
+        take_profit=None,
+        stop_loss=attachment,
+        take_profit_basis=None,
+        stop_loss_basis=basis,
+    )
+
+
+def _grvt_basis(value: object) -> TrailingBasis | None:
+    if not isinstance(value, str):
+        return None
+    return _GRVT_TRIGGER_BY_BASES.get(value.strip().upper())
