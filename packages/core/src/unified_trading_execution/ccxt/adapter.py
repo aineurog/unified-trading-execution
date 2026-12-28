@@ -44,7 +44,6 @@ from unified_trading_execution.ccxt.market_data import (
 )
 from unified_trading_execution.ccxt.markets import (
     instrument_from_market,
-    parse_instrument_spec,
     resolve_market,
 )
 from unified_trading_execution.ccxt.numeric import as_decimal
@@ -350,7 +349,8 @@ class CcxtAdapter(Adapter):
             market_type=profile.market_type,
             subtype=profile.subtype,
         )
-        spec = parse_instrument_spec(
+        spec = await self._behavior.instrument_spec(
+            client,
             market,
             precision_mode=getattr(client, "precisionMode", None),
             market_type=profile.market_type,
@@ -828,6 +828,7 @@ class CcxtAdapter(Adapter):
                     "Skipping CCXT stream order for unmapped symbol %r", entry.get("symbol")
                 )
                 continue
+            self._behavior.note_stream_order(entry)
             try:
                 order = self._behavior.translate_stream_order(
                     entry,

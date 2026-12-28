@@ -1548,3 +1548,111 @@ def _grvt_basis(value: object) -> TrailingBasis | None:
     if not isinstance(value, str):
         return None
     return _GRVT_TRIGGER_BY_BASES.get(value.strip().upper())
+
+
+# ---------------------------------------------------------------------------
+# Bitfinex linear swap
+# ---------------------------------------------------------------------------
+#
+# Bitfinex has no position TP/SL endpoint, so protection is expressed as owned
+# reduce only orders on the single order space: the stop loss is a market on
+# trigger ``STOP`` order and the take profit is a resting reduce only
+# ``LIMIT`` order (the venue's only trigger primitive fires on the adverse
+# side, so a profit target cannot be a stop). Both carry deterministic
+# ``ute<hash>`` client ids which ``to_bitfinex_client_order_id`` maps into the
+# venue ``cid`` integer space with the ``2**44`` protection bit set — regular
+# ids hash below it — so a venue echo is recognized by magnitude alone.
+
+_BITFINEX_PROTECTION_CID_BASE = 1 << 44
+
+
+def bitfinex_protection_client_order_ids(
+    position_id: str,
+    *,
+    take_profit_price: str | None = None,
+    stop_loss_price: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Return the ``ute`` client ids for one position's two protective legs.
+
+    Each side gets a deterministic id carrying the position prefix, a side
+    mask, and a hash of that side's trigger content, so an unchanged request
+    stays idempotent and a reprice gets fresh ids.
+    """
+    prefix = _protection_prefix(position_id)
+    take_profit_id = stop_loss_id = None
+    if take_profit_price is not None:
+        content = f"{prefix}|tp={take_profit_price}"
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        take_profit_id = f"{prefix}t{digest[:_CONTENT_HASH_CHARS]}"
+    if stop_loss_price is not None:
+        content = f"{prefix}|sl={stop_loss_price}"
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        stop_loss_id = f"{prefix}s{digest[:_CONTENT_HASH_CHARS]}"
+    if take_profit_id is None and stop_loss_id is None:
+        raise ValueError("at least one protective side is required")
+    return take_profit_id, stop_loss_id
+
+
+def bitfinex_is_protection_entry(entry: Mapping[str, object]) -> bool:
+    """Whether *entry* is one of the adapter's Bitfinex protective orders.
+
+    Order rows are positional lists; ``cid`` at index 2 is the JSON integer
+    the venue echoes. Protection legs carry the ``2**44`` flag bit, which
+    regular hashed ids never reach.
+    """
+    info = entry.get("info")
+    if not isinstance(info, list) or len(info) <= 2:
+        return False
+    raw_cid = info[2]
+    if isinstance(raw_cid, bool):
+        return False
+    if isinstance(raw_cid, int):
+        return raw_cid >= _BITFINEX_PROTECTION_CID_BASE
+    if isinstance(raw_cid, str) and raw_cid.strip().isdigit():
+        return int(raw_cid) >= _BITFINEX_PROTECTION_CID_BASE
+    return False
+
+
+def parse_bitfinex_protection_entry(entry: Mapping[str, object]) -> ParsedProtection:
+    """Read one Bitfinex protective order row.
+
+    The leg kind is told apart by the raw order type at index 8: ``STOP``
+    (with its trigger at index 16) is the stop loss and ``LIMIT`` is the
+    take profit, whose resting price doubles as its trigger. Any other type
+    under a protection cid is rejected rather than guessed.
+    """
+    info = entry.get("info")
+    if not isinstance(info, list) or len(info) <= 16:
+        raise PlatformError("Bitfinex protective order is missing its raw payload")
+    raw_type = info[8]
+    base_type = (
+        raw_type.strip().removeprefix("EXCHANGE ").strip().upper()
+        if isinstance(raw_type, str)
+        else ""
+    )
+    if base_type == "STOP":
+        kind = "sl"
+    elif base_type == "LIMIT":
+        kind = "tp"
+    else:
+        raise PlatformError(
+            f"Bitfinex protective order has unsupported type {raw_type!r}; "
+            "only STOP stop loss and LIMIT take profit legs are placed"
+        )
+    raw_price = info[16]
+    if raw_price in (None, ""):
+        raise PlatformError("Bitfinex protective order is missing its price")
+    attachment = TpSlAttachment(trigger_price=_positive_decimal(raw_price, "trigger price"))
+    if kind == "tp":
+        return ParsedProtection(
+            take_profit=attachment,
+            stop_loss=None,
+            take_profit_basis=None,
+            stop_loss_basis=None,
+        )
+    return ParsedProtection(
+        take_profit=None,
+        stop_loss=attachment,
+        take_profit_basis=None,
+        stop_loss_basis=None,
+    )

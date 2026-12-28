@@ -72,6 +72,7 @@ _DERIBIT = _load_test_module("test_deribit_adapter")
 _BLOFIN = _load_test_module("test_blofin_adapter")
 _WOOFI = _load_test_module("test_woofipro_adapter")
 _GRVT = _load_test_module("test_grvt_adapter")
+_BITFINEX = _load_test_module("test_bitfinex_adapter")
 
 SWAP = CcxtMarketType.SWAP
 DEMO = CcxtEnvironment.DEMO
@@ -93,6 +94,8 @@ DERIBIT_KEY = ExchangeProfileKey("deribit", SWAP, "linear", SANDBOX)
 BLOFIN_KEY = ExchangeProfileKey("blofin", SWAP, "linear", DEMO)
 WOOFI_KEY = ExchangeProfileKey("woofipro", SWAP, "linear", SANDBOX)
 GRVT_KEY = ExchangeProfileKey("grvt", SWAP, "linear", SANDBOX)
+LIVE = CcxtEnvironment.LIVE
+BITFINEX_KEY = ExchangeProfileKey("bitfinex", SWAP, "linear", LIVE)
 
 
 def _registry_for(key: ExchangeProfileKey) -> CcxtProfileRegistry:
@@ -439,6 +442,45 @@ async def _connect_grvt(
     return adapter, recording.instances[0]
 
 
+async def _connect_bitfinex(
+    monkeypatch: pytest.MonkeyPatch,
+    capabilities: frozenset[ProfileCapability],
+) -> tuple[CcxtAdapter, Any]:
+    recording = _BITFINEX.RecordingFactory()
+    monkeypatch.setattr(ccxt_async, "bitfinex", recording)
+    registry = CcxtProfileRegistry(
+        (
+            ProfileCertification(
+                key=BITFINEX_KEY,
+                status=CertificationStatus.MOCK_TESTED,
+                capabilities=frozenset(capabilities),
+            ),
+        )
+    )
+    config = CcxtConfig(
+        "bitfinex",
+        market_type=SWAP,
+        subtype="linear",
+        environment=LIVE,
+        account_mode="net",
+    )
+    adapter = CcxtAdapter(config, profile_registry=registry)
+    await adapter.connect()
+    return adapter, recording.instances[0]
+
+
+def _seed_bitfinex_open(exchange: Any) -> None:
+    exchange.positions = [_BITFINEX.make_position()]
+
+
+def _seed_bitfinex_flat(exchange: Any) -> None:
+    exchange.positions = [_BITFINEX.make_position(0.0)]
+
+
+def _bitfinex_protective_count(exchange: Any) -> int:
+    return sum(1 for entry in exchange.open_orders.values() if _BITFINEX.is_protection(entry))
+
+
 async def _connect_kraken(monkeypatch: pytest.MonkeyPatch) -> tuple[CcxtAdapter, Any]:
     adapter = await _CAPS.connected(monkeypatch, market=_CAPS.SPOT_MARKET)
     return adapter, None
@@ -661,6 +703,17 @@ PROTECTED_VENUES = (
         seed_flat=_seed_grvt_flat,
         protective_count=_grvt_protective_count,
     ),
+    ProtectedVenue(
+        name="bitfinex-linear-swap",
+        connect=_connect_bitfinex,
+        instrument=_BITFINEX.BTC_USDT_SWAP,
+        position_id=_BITFINEX.POSITION_ID,
+        take_profit_price="35000",
+        stop_loss_price="28000",
+        seed_open=_seed_bitfinex_open,
+        seed_flat=_seed_bitfinex_flat,
+        protective_count=_bitfinex_protective_count,
+    ),
 )
 
 ORDER_TYPE_VENUES = (
@@ -709,6 +762,11 @@ ORDER_TYPE_VENUES = (
         name="grvt-linear-swap",
         connect=lambda mp: _connect_grvt(mp, frozenset()),
         instrument=_GRVT.BTC_USDT_SWAP,
+    ),
+    OrderTypeVenue(
+        name="bitfinex-linear-swap",
+        connect=lambda mp: _connect_bitfinex(mp, frozenset()),
+        instrument=_BITFINEX.BTC_USDT_SWAP,
     ),
 )
 

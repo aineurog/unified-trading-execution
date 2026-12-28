@@ -26,6 +26,7 @@ from unified_trading_execution.adapter import (
     Adapter,
     PositionProtectionCapability,
 )
+from unified_trading_execution.ccxt.markets import parse_instrument_spec
 from unified_trading_execution.ccxt.orders import (
     CcxtOrderRequest,
     build_order_request,
@@ -33,7 +34,7 @@ from unified_trading_execution.ccxt.orders import (
     is_same_client_order_id,
     parse_order_result,
 )
-from unified_trading_execution.ccxt.profiles import CcxtEnvironment
+from unified_trading_execution.ccxt.profiles import CcxtEnvironment, CcxtMarketType
 from unified_trading_execution.ccxt.protection import ParsedProtection
 from unified_trading_execution.ccxt.reconciliation import (
     FILL_LOOKBACK_MARGIN_MS,
@@ -60,7 +61,7 @@ from unified_trading_execution.errors import (
 )
 from unified_trading_execution.trailing.types import TrailingBasis
 from unified_trading_execution.types.enums import OrderType
-from unified_trading_execution.types.instrument import Instrument
+from unified_trading_execution.types.instrument import Instrument, InstrumentSpec
 from unified_trading_execution.types.market_data import Ticker
 from unified_trading_execution.types.order import (
     FillRecord,
@@ -278,6 +279,31 @@ class VenueBehavior:
         return Adapter.position_protection_capability(self._adapter, instrument)
 
     # ------------------------------------------------------------------
+    # Market metadata
+    # ------------------------------------------------------------------
+
+    async def instrument_spec(
+        self,
+        client: Any,
+        market: Mapping[str, object],
+        *,
+        precision_mode: object,
+        market_type: CcxtMarketType,
+    ) -> InstrumentSpec:
+        """Map one market's precision and limits to an :class:`InstrumentSpec`.
+
+        The default delegates to the shared CCXT market rules. A venue whose
+        precision mode has no fixed step — for example significant digit
+        precision, where the step depends on the price magnitude — overrides
+        this hook and may await venue calls such as a ticker fetch.
+        """
+        return parse_instrument_spec(
+            market,
+            precision_mode=precision_mode,
+            market_type=market_type,
+        )
+
+    # ------------------------------------------------------------------
     # Translation
     # ------------------------------------------------------------------
 
@@ -384,6 +410,9 @@ class VenueBehavior:
     ) -> str:
         """Resolve the client order id a fill is filed under."""
         return fill_client_order_id(trade, id_map, exchange_id=self._exchange_id)
+
+    def note_stream_order(self, entry: Mapping[str, object]) -> None:
+        """Observe one mapped stream order entry; the default ignores it."""
 
     # ------------------------------------------------------------------
     # Order operations

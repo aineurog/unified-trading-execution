@@ -295,6 +295,47 @@ _WOOFI_STATUS: dict[str, OrderStatus] = {
     "rejected": OrderStatus.REJECTED,
 }
 
+# Bitfinex client ids are JSON integers and the ``--cid`` probe verified the
+# venue accepts ``cid <= 2**45`` (35184372088832) and rejects anything above.
+# The codec therefore hashes into 44 payload bits with the top bit (``2**44``)
+# marking owned protection legs, so every generated id stays below the bound.
+# Regular numeric passthrough stops below the flag bit so a user supplied id
+# can never collide with the protection band.
+_BITFINEX_CID_PAYLOAD_MASK = 2**44 - 1
+_BITFINEX_PROTECTION_FLAG = 2**44
+_BITFINEX_CID_MAX = 2**44 - 1
+
+# Bitfinex futures order types carry their time in force in the type itself:
+# ``IOC`` and ``FOK`` are order types that require a price and never rest.
+# ``STOP`` is a market on trigger order; ``STOP LIMIT`` is rejected by the
+# venue on every tested variant, so it is never declared. ``TRAILING STOP``
+# exists on the venue but the unified model has no trailing order type.
+_BITFINEX_TIME_IN_FORCE: dict[OrderType, frozenset[TimeInForce]] = {
+    OrderType.MARKET: frozenset({TimeInForce.GTC}),
+    OrderType.LIMIT: frozenset({TimeInForce.GTC, TimeInForce.IOC, TimeInForce.FOK}),
+    OrderType.STOP: frozenset({TimeInForce.GTC}),
+    OrderType.STOP_LIMIT: frozenset(),
+}
+
+# Bitfinex reports the raw lifecycle in order row index 13: ``ACTIVE`` while
+# resting, ``EXECUTED @ px(amt)`` on a fill, ``CANCELED`` plus the
+# self cancelling variants ``IOC CANCELED``/``FILLORKILL CANCELED``/
+# ``POSTONLY CANCELED``, ``PARTIALLY FILLED @ ...`` for partials, and
+# ``RSN_*`` reason codes for venue side cancellations.
+_BITFINEX_STATUS: dict[str, OrderStatus] = {
+    "active": OrderStatus.OPEN,
+    "partially filled": OrderStatus.PARTIALLY_FILLED,
+    "executed": OrderStatus.FILLED,
+    "canceled": OrderStatus.CANCELLED,
+    "ioc canceled": OrderStatus.CANCELLED,
+    "fillorkill canceled": OrderStatus.CANCELLED,
+    "postonly canceled": OrderStatus.CANCELLED,
+    "insufficient": OrderStatus.CANCELLED,
+    "rsn_dust": OrderStatus.REJECTED,
+    "rsn_pause": OrderStatus.REJECTED,
+    "rsn_pos_notfound": OrderStatus.CANCELLED,
+}
+
 # Bitget collapses every partial fill into unified ``open`` just like OKX, so
 # the venue's own status field is read first. ``not_trigger`` is a live plan
 # order waiting for its trigger; ``triggered`` means the plan fired and its
@@ -661,6 +702,60 @@ def from_grvt_client_order_id(candidate: str) -> str:
     return candidate
 
 
+def to_bitfinex_client_order_id(client_order_id: str) -> str:
+    """Return a Bitfinex accepted ``cid`` for a unified client order ID.
+
+    Bitfinex ``cid`` is a JSON integer the venue accepts up to ``2**45``
+    inclusive (verified by the ``--cid`` probe; ``2**45 + 1`` is rejected).
+    A UUID cannot be carried reversibly, so it is sent as the decimal form
+    of 44 bits of its SHA-256 — deterministic, one way, and always below
+    the protection flag bit. Owned protection legs carry the ``ute`` prefix
+    and get the ``2**44`` flag so venue echoes are recognized by magnitude
+    alone. A numeric id already below the flag bit passes through so
+    re-keyed records keep working; the ``[2**44, 2**45]`` band is reserved
+    for protection legs.
+    """
+    if client_order_id.isdigit():
+        value = int(client_order_id)
+        if value <= _BITFINEX_CID_MAX:
+            return str(value)
+        raise InvalidOrderError(
+            "Bitfinex cid must be an integer below 2**44 for regular orders; "
+            "the adapter never truncates an identifier"
+        )
+    protection = client_order_id.startswith("ute")
+    if not (
+        _UUID_DASHED.fullmatch(client_order_id)
+        or _UUID_PLAIN.fullmatch(client_order_id)
+        or protection
+    ):
+        raise InvalidOrderError(
+            "Bitfinex client_order_id must be a UUID, an ute protection id, "
+            "or a decimal cid in range; Bitfinex accepts integer cids only "
+            "and the adapter never truncates an identifier"
+        )
+    digest = hashlib.sha256(client_order_id.replace("-", "").lower().encode("ascii")).digest()
+    payload = int.from_bytes(digest[:8], "big") & _BITFINEX_CID_PAYLOAD_MASK
+    if protection:
+        payload |= _BITFINEX_PROTECTION_FLAG
+    elif payload == 0:
+        # ``cid=0`` is indistinguishable from an absent client id; nudge the
+        # one colliding hash onto the first real value.
+        payload = 1
+    return str(payload)
+
+
+def from_bitfinex_client_order_id(candidate: str) -> str:
+    """Return the unified form of a Bitfinex ``cid``.
+
+    The venue id is at most ``2**45`` and cannot encode the 128 bit
+    unified UUID, so the venue value is kept verbatim — it is itself a valid
+    client order id. The venue behavior substitutes the UUID for ids it
+    placed during the session.
+    """
+    return candidate
+
+
 def to_venue_client_order_id(exchange_id: str, client_order_id: str) -> str:
     """Return the client order ID shape the profile's venue accepts."""
     if exchange_id == "kraken":
@@ -683,6 +778,8 @@ def to_venue_client_order_id(exchange_id: str, client_order_id: str) -> str:
         return to_woofipro_client_order_id(client_order_id)
     if exchange_id == "grvt":
         return to_grvt_client_order_id(client_order_id)
+    if exchange_id == "bitfinex":
+        return to_bitfinex_client_order_id(client_order_id)
     raise UnsupportedProfileError(
         f"CCXT client order ID mapping is not certified for {exchange_id!r}"
     )
@@ -815,6 +912,29 @@ def entry_client_order_id(
                     return from_woofipro_client_order_id(raw_id.strip())
         return None
 
+    if exchange_id == "bitfinex":
+        # Bitfinex order rows carry ``cid`` at index 2 and trade rows at
+        # index 11, both as JSON integers; ccxt copies the order cid into the
+        # unified ``clientOrderId`` on REST reads but stream order pushes put
+        # the group id there instead, so the raw row is authoritative. Row
+        # shapes are told apart by layout: an order row has the market id
+        # string at index 3, a trade row has the order id integer there.
+        if isinstance(info, list):
+            if len(info) >= 20 and isinstance(info[3], str):
+                raw_cid = info[2]
+            elif len(info) >= 12 and isinstance(info[1], str) and isinstance(info[3], int):
+                raw_cid = info[11]
+            else:
+                raw_cid = None
+            if isinstance(raw_cid, int) and not isinstance(raw_cid, bool):
+                return str(raw_cid)
+            if isinstance(raw_cid, str) and raw_cid.strip().isdigit():
+                return raw_cid.strip()
+        candidate = entry.get("clientOrderId")
+        if isinstance(candidate, str) and candidate.strip().isdigit():
+            return candidate.strip()
+        return None
+
     if exchange_id == "grvt":
         # GRVT echoes the id as ``metadata.client_order_id`` on order rows
         # (unified ``clientOrderId`` is populated from it) and as
@@ -862,6 +982,13 @@ def is_same_client_order_id(
         # venue space so a numeric echo matches the UUID that produced it.
         try:
             return candidate.strip() == to_grvt_client_order_id(expected)
+        except InvalidOrderError:
+            return candidate == expected
+    if exchange_id == "bitfinex":
+        # Same shape as GRVT: the venue id is the sub ``2**45`` integer
+        # encoding of the unified id, so compare in venue space.
+        try:
+            return candidate.strip() == to_bitfinex_client_order_id(expected)
         except InvalidOrderError:
             return candidate == expected
     if exchange_id in ("okx", "bitget", "bingx", "derive", "deribit", "blofin", "woofipro"):
@@ -957,6 +1084,14 @@ def build_order_request(
         )
     if exchange_id == "grvt":
         return _build_grvt_request(
+            order,
+            symbol=symbol,
+            amount=amount,
+            price=price,
+            stop_price=stop_price,
+        )
+    if exchange_id == "bitfinex":
+        return _build_bitfinex_request(
             order,
             symbol=symbol,
             amount=amount,
@@ -1544,6 +1679,71 @@ def _build_grvt_request(
     )
 
 
+def _build_bitfinex_request(
+    order: UnifiedOrder,
+    *,
+    symbol: str,
+    amount: str,
+    price: str | None,
+    stop_price: str | None,
+) -> CcxtOrderRequest:
+    client_order_id = order.client_order_id
+    if client_order_id is None:
+        raise InvalidOrderError("Core must assign client_order_id before CCXT order placement")
+    if order.position_id is not None:
+        raise UnsupportedOrderTypeError(
+            "Bitfinex linear swap order placement cannot target a position_id; "
+            "the profile is certified for net position mode"
+        )
+    if order.take_profit is not None or order.stop_loss is not None:
+        raise UnsupportedOrderTypeError(
+            "Bitfinex order level take_profit/stop_loss attachments are not certified"
+        )
+    if order.order_type is OrderType.STOP_LIMIT:
+        raise UnsupportedOrderTypeError(
+            "Bitfinex rejects STOP LIMIT orders on every tested variant; "
+            "only market on trigger STOP orders are supported"
+        )
+
+    supported = _BITFINEX_TIME_IN_FORCE.get(order.order_type)
+    if supported is None or order.time_in_force not in supported:
+        raise UnsupportedOrderTypeError(
+            f"Bitfinex linear swap {order.order_type.value} orders do not support "
+            f"time_in_force={order.time_in_force.value}"
+        )
+
+    params: dict[str, object] = {"clientOrderId": to_bitfinex_client_order_id(client_order_id)}
+    is_trigger = order.order_type is OrderType.STOP
+    if is_trigger:
+        if stop_price is None:
+            raise InvalidOrderError("stop_price is required for stop orders")
+        params["triggerPrice"] = stop_price
+    elif order.time_in_force is TimeInForce.IOC:
+        params["timeInForce"] = "IOC"
+    elif order.time_in_force is TimeInForce.FOK:
+        params["timeInForce"] = "FOK"
+    if order.reduce_only:
+        params["reduceOnly"] = True
+
+    if order.order_type in (OrderType.MARKET, OrderType.STOP):
+        ccxt_type = "market"
+        ccxt_price = None
+    else:
+        if price is None:
+            raise InvalidOrderError("price is required for limit orders")
+        ccxt_type = "limit"
+        ccxt_price = price
+
+    return CcxtOrderRequest(
+        symbol=symbol,
+        order_type=ccxt_type,
+        side="buy" if order.side is OrderSide.BUY else "sell",
+        amount=amount,
+        price=ccxt_price,
+        params=params,
+    )
+
+
 def parse_order_result(
     entry: Mapping[str, object],
     *,
@@ -1609,6 +1809,29 @@ def map_order_status(
     ``partially_filled`` into ``open``, so the venue field is read first.
     """
     info = entry.get("info")
+    if exchange_id == "bitfinex":
+        # Bitfinex order rows are positional lists; the lifecycle text lives
+        # at index 13 (``ACTIVE``, ``EXECUTED @ px(amt)``,
+        # ``IOC CANCELED``, ``RSN_*`` reason codes). The trailing
+        # ``@ price(amount)`` annotation and fill price suffix are stripped
+        # before the table lookup.
+        if isinstance(info, list) and len(info) > 13:
+            status_text = str(info[13] or "").strip().lower()
+            if status_text.startswith("executed"):
+                status_text = "executed"
+            elif status_text.startswith("partially"):
+                status_text = "partially filled"
+            elif status_text.startswith("rsn_pos"):
+                status_text = "rsn_pos_notfound"
+            mapped = _BITFINEX_STATUS.get(status_text)
+            if mapped is not None:
+                return mapped
+            if status_text.startswith("rsn_"):
+                return OrderStatus.REJECTED
+            raise PlatformError(f"Unknown Bitfinex order status {info[13]!r}")
+        return _map_status_text(
+            str(entry.get("status") or "").lower(), _BITFINEX_STATUS, source="Bitfinex"
+        )
     if isinstance(info, Mapping):
         if exchange_id == "okx":
             raw_state = info.get("state")
@@ -1725,11 +1948,14 @@ def _require_supported_profile(
         return
     if exchange_id == "grvt" and market_type is CcxtMarketType.SWAP and subtype == "linear":
         return
+    if exchange_id == "bitfinex" and market_type is CcxtMarketType.SWAP and subtype == "linear":
+        return
     raise UnsupportedProfileError(
         "CCXT order mapping is certified only for Kraken spot, OKX linear swaps, "
         f"Bitget linear swaps, Gate linear swaps, BingX linear swaps, Derive "
-        f"linear swaps, Deribit linear swaps, BloFin linear swaps, and GRVT "
-        f"linear swaps; refusing {exchange_id!r} {market_type.value} subtype {subtype!r}"
+        f"linear swaps, Deribit linear swaps, BloFin linear swaps, GRVT "
+        f"linear swaps, and Bitfinex linear swaps; refusing {exchange_id!r} "
+        f"{market_type.value} subtype {subtype!r}"
     )
 
 
