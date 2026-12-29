@@ -1656,3 +1656,141 @@ def parse_bitfinex_protection_entry(entry: Mapping[str, object]) -> ParsedProtec
         take_profit_basis=None,
         stop_loss_basis=None,
     )
+
+
+# ---------------------------------------------------------------------------
+# Nado
+# ---------------------------------------------------------------------------
+
+_NADO_REQUEST_ID_FLAG = 1 << 52
+_NADO_X18 = Decimal(10) ** 18
+
+
+def nado_protection_client_order_ids(
+    position_id: str,
+    *,
+    take_profit_price: str | None = None,
+    stop_loss_price: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Return the ``ute`` client ids for one position's two protective legs.
+
+    Each side gets a deterministic id carrying the position prefix, a side
+    mask, and a hash of that side's trigger content, so an unchanged request
+    stays idempotent and a reprice gets fresh ids. The venue codec turns the
+    ``ute`` prefix into the ``2**52`` request id flag.
+    """
+    prefix = _protection_prefix(position_id)
+    take_profit_id = stop_loss_id = None
+    if take_profit_price is not None:
+        content = f"{prefix}|tp={take_profit_price}"
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        take_profit_id = f"{prefix}t{digest[:_CONTENT_HASH_CHARS]}"
+    if stop_loss_price is not None:
+        content = f"{prefix}|sl={stop_loss_price}"
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        stop_loss_id = f"{prefix}s{digest[:_CONTENT_HASH_CHARS]}"
+    if take_profit_id is None and stop_loss_id is None:
+        raise ValueError("at least one protective side is required")
+    return take_profit_id, stop_loss_id
+
+
+def _nado_request_id(entry: Mapping[str, object]) -> int | None:
+    """Return the echoed integer request id on a Nado order row, if any.
+
+    Regular order rows carry ``info.id``; trigger service rows nest the
+    place order under ``info.order`` where ``id`` sits beside ``digest``.
+    Archive rows echo no request id at all.
+    """
+    info = entry.get("info")
+    if not isinstance(info, Mapping):
+        return None
+    candidates: list[object] = [info.get("id")]
+    nested = info.get("order")
+    if isinstance(nested, Mapping):
+        candidates.append(nested.get("id"))
+    for raw in candidates:
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return raw
+        if isinstance(raw, float) and raw.is_integer():
+            return int(raw)
+        if isinstance(raw, str) and raw.strip().isdigit():
+            return int(raw.strip())
+    return None
+
+
+def nado_is_protection_entry(entry: Mapping[str, object]) -> bool:
+    """Whether *entry* is one of the adapter's Nado protective orders.
+
+    Protective legs are placed with a request id carrying the ``2**52``
+    flag, which the venue echoes on open order rows in both the regular and
+    the trigger space. Regular hashed ids never reach the flag.
+    """
+    request_id = _nado_request_id(entry)
+    return request_id is not None and request_id >= _NADO_REQUEST_ID_FLAG
+
+
+def _nado_x18(value: object, field: str) -> Decimal | None:
+    """Return an x18 fixed point field as a decimal, or ``None``."""
+    if value is None or value == "":
+        return None
+    try:
+        parsed = as_decimal(value, field=field)
+    except ValueError:
+        return None
+    return parsed / _NADO_X18
+
+
+def parse_nado_protection_entry(entry: Mapping[str, object]) -> ParsedProtection:
+    """Read one Nado protective trigger order row.
+
+    Every leg is a trigger order, so the kind cannot come from the order
+    type. It is derived from the leg side and the oracle trigger direction:
+    a sell leg (closing a long) takes profit on ``oracle_price_above`` and
+    stops out on ``oracle_price_below``; a buy leg mirrors that. Any other
+    shape under a flagged request id is rejected rather than guessed.
+    """
+    info = entry.get("info")
+    if not isinstance(info, Mapping):
+        raise PlatformError("Nado protective order is missing its raw payload")
+    place = info.get("order")
+    if not isinstance(place, Mapping):
+        raise PlatformError("Nado protective order is not a trigger order row")
+    raw_order = place.get("order")
+    trigger = place.get("trigger")
+    if not isinstance(raw_order, Mapping) or not isinstance(trigger, Mapping):
+        raise PlatformError("Nado protective order is missing its signed order")
+    amount = _nado_x18(raw_order.get("amount"), "amount")
+    if amount is None or amount == 0:
+        raise PlatformError("Nado protective order is missing its amount")
+    sell_leg = amount < 0
+    price_trigger = trigger.get("price_trigger")
+    requirement = (
+        price_trigger.get("price_requirement") if isinstance(price_trigger, Mapping) else None
+    )
+    if not isinstance(requirement, Mapping):
+        raise PlatformError("Nado protective order is missing its trigger condition")
+    above = _nado_x18(requirement.get("oracle_price_above"), "oracle_price_above")
+    below = _nado_x18(requirement.get("oracle_price_below"), "oracle_price_below")
+    if (above is None) == (below is None):
+        raise PlatformError("Nado protective order has an ambiguous trigger condition")
+    trigger_price = above if above is not None else below
+    assert trigger_price is not None
+    if sell_leg:
+        kind = "tp" if above is not None else "sl"
+    else:
+        kind = "sl" if above is not None else "tp"
+    limit_price = _nado_x18(raw_order.get("priceX18"), "priceX18")
+    attachment = TpSlAttachment(trigger_price=trigger_price, limit_price=limit_price)
+    if kind == "tp":
+        return ParsedProtection(
+            take_profit=attachment,
+            stop_loss=None,
+            take_profit_basis=None,
+            stop_loss_basis=None,
+        )
+    return ParsedProtection(
+        take_profit=None,
+        stop_loss=attachment,
+        take_profit_basis=None,
+        stop_loss_basis=None,
+    )

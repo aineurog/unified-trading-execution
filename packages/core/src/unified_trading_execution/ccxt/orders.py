@@ -756,6 +756,72 @@ def from_bitfinex_client_order_id(candidate: str) -> str:
     return candidate
 
 
+# Every Nado request id must stay below 2**53: the venue echoes ``id``
+# through a float64 path, so larger integers come back rounded (verified on
+# testnet — 299344161298028769 echoed as 299344161298028800) and can never
+# be matched back to the UUID that produced them.
+_NADO_CID_MAX = (1 << 53) - 1
+_NADO_ID_PAYLOAD_MASK = (1 << 52) - 1
+_NADO_PROTECTION_FLAG = 1 << 52
+
+
+def to_nado_client_order_id(client_order_id: str) -> str:
+    """Return a Nado accepted ``id`` request id for a unified client order ID.
+
+    Nado orders carry no client id field; the only client supplied value the
+    venue echoes is the integer ``id`` on the place order request (verified
+    on testnet — it round trips on open order rows as ``info.id`` and on
+    trigger rows as ``info.order.id``). A UUID cannot be carried reversibly,
+    so it is sent as the decimal form of 52 bits of its SHA-256 —
+    deterministic and collision safe, and capped below ``2**53`` so the
+    venue's float64 echo returns the exact value. Owned protection legs
+    carry the ``ute`` prefix and get the ``2**52`` flag, which regular ids
+    never reach, so venue echoes are recognized by magnitude alone. A
+    numeric id already in range passes through so re-keyed records keep
+    working.
+    """
+    if client_order_id.isdigit():
+        value = int(client_order_id)
+        if value <= _NADO_CID_MAX:
+            return str(value)
+        raise InvalidOrderError(
+            "Nado client_order_id must be a UUID, an ute protection id, "
+            "or a decimal id below 2**53; Nado accepts integer request ids "
+            "only and the adapter never truncates an identifier"
+        )
+    protection = client_order_id.startswith("ute")
+    if not (
+        _UUID_DASHED.fullmatch(client_order_id)
+        or _UUID_PLAIN.fullmatch(client_order_id)
+        or protection
+    ):
+        raise InvalidOrderError(
+            "Nado client_order_id must be a UUID, an ute protection id, "
+            "or a decimal id below 2**53; Nado accepts integer request ids "
+            "only and the adapter never truncates an identifier"
+        )
+    digest = hashlib.sha256(client_order_id.replace("-", "").lower().encode("ascii")).digest()
+    payload = int.from_bytes(digest[:8], "big") & _NADO_ID_PAYLOAD_MASK
+    if payload == 0:
+        # ``id=0`` reads as an absent request id; nudge the one colliding
+        # hash onto the first real value.
+        payload = 1
+    if protection:
+        payload |= _NADO_PROTECTION_FLAG
+    return str(payload)
+
+
+def from_nado_client_order_id(candidate: str) -> str:
+    """Return the unified form of a Nado ``id`` request id.
+
+    The venue id is at most ``2**53`` and cannot encode the 128 bit unified
+    UUID, so the venue value is kept verbatim — it is itself a valid client
+    order id. The venue behavior substitutes the UUID for ids it placed
+    during the session.
+    """
+    return candidate
+
+
 def to_venue_client_order_id(exchange_id: str, client_order_id: str) -> str:
     """Return the client order ID shape the profile's venue accepts."""
     if exchange_id == "kraken":
@@ -780,6 +846,8 @@ def to_venue_client_order_id(exchange_id: str, client_order_id: str) -> str:
         return to_grvt_client_order_id(client_order_id)
     if exchange_id == "bitfinex":
         return to_bitfinex_client_order_id(client_order_id)
+    if exchange_id == "nado":
+        return to_nado_client_order_id(client_order_id)
     raise UnsupportedProfileError(
         f"CCXT client order ID mapping is not certified for {exchange_id!r}"
     )
@@ -956,6 +1024,19 @@ def entry_client_order_id(
                     return from_grvt_client_order_id(raw_id.strip())
         return None
 
+    if exchange_id == "nado":
+        # Nado rows never populate the unified ``clientOrderId``: the venue
+        # request id echoes only on open order rows (``info.id`` regular,
+        # ``info.order.id`` trigger) and is absent from archive rows, so it
+        # cannot serve as a stable identity across the order lifecycle. The
+        # venue behavior keys records by the order digest instead; a
+        # ``clientOrderId`` present on an entry is one this behavior
+        # synthesized for a stream update and is returned verbatim.
+        candidate = entry.get("clientOrderId")
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate
+        return None
+
     if isinstance(candidate, str) and candidate.strip():
         return candidate
     if isinstance(info, Mapping):
@@ -993,6 +1074,13 @@ def is_same_client_order_id(
             return candidate == expected
     if exchange_id in ("okx", "bitget", "bingx", "derive", "deribit", "blofin", "woofipro"):
         return _okx_id_key(candidate) == _okx_id_key(expected)
+    if exchange_id == "nado":
+        # The venue id is the int64 request id encoding of the unified id;
+        # compare in venue space so a numeric echo matches its UUID.
+        try:
+            return candidate.strip() == to_nado_client_order_id(expected)
+        except InvalidOrderError:
+            return candidate == expected
     if exchange_id == "gate":
         return _gate_id_key(candidate) == _gate_id_key(expected)
     if candidate == expected:

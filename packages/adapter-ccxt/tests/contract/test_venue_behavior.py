@@ -73,6 +73,7 @@ _BLOFIN = _load_test_module("test_blofin_adapter")
 _WOOFI = _load_test_module("test_woofipro_adapter")
 _GRVT = _load_test_module("test_grvt_adapter")
 _BITFINEX = _load_test_module("test_bitfinex_adapter")
+_NADO = _load_test_module("test_nado_adapter")
 
 SWAP = CcxtMarketType.SWAP
 DEMO = CcxtEnvironment.DEMO
@@ -96,6 +97,7 @@ WOOFI_KEY = ExchangeProfileKey("woofipro", SWAP, "linear", SANDBOX)
 GRVT_KEY = ExchangeProfileKey("grvt", SWAP, "linear", SANDBOX)
 LIVE = CcxtEnvironment.LIVE
 BITFINEX_KEY = ExchangeProfileKey("bitfinex", SWAP, "linear", LIVE)
+NADO_KEY = ExchangeProfileKey("nado", SWAP, "linear", SANDBOX)
 
 
 def _registry_for(key: ExchangeProfileKey) -> CcxtProfileRegistry:
@@ -481,6 +483,45 @@ def _bitfinex_protective_count(exchange: Any) -> int:
     return sum(1 for entry in exchange.open_orders.values() if _BITFINEX.is_protection(entry))
 
 
+async def _connect_nado(
+    monkeypatch: pytest.MonkeyPatch,
+    capabilities: frozenset[ProfileCapability],
+) -> tuple[CcxtAdapter, Any]:
+    recording = _NADO.RecordingFactory()
+    monkeypatch.setattr(ccxt_async, "nado", recording)
+    registry = CcxtProfileRegistry(
+        (
+            ProfileCertification(
+                key=NADO_KEY,
+                status=CertificationStatus.MOCK_TESTED,
+                capabilities=frozenset(capabilities),
+            ),
+        )
+    )
+    config = CcxtConfig(
+        "nado",
+        market_type=SWAP,
+        subtype="linear",
+        environment=SANDBOX,
+        account_mode="net",
+    )
+    adapter = CcxtAdapter(config, profile_registry=registry)
+    await adapter.connect()
+    return adapter, recording.instances[0]
+
+
+def _seed_nado_open(exchange: Any) -> None:
+    exchange.positions = [_NADO.make_position()]
+
+
+def _seed_nado_flat(exchange: Any) -> None:
+    exchange.positions = [_NADO.make_position(contracts=0.0, side=None)]
+
+
+def _nado_protective_count(exchange: Any) -> int:
+    return len(_NADO.open_protection(exchange))
+
+
 async def _connect_kraken(monkeypatch: pytest.MonkeyPatch) -> tuple[CcxtAdapter, Any]:
     adapter = await _CAPS.connected(monkeypatch, market=_CAPS.SPOT_MARKET)
     return adapter, None
@@ -714,6 +755,17 @@ PROTECTED_VENUES = (
         seed_flat=_seed_bitfinex_flat,
         protective_count=_bitfinex_protective_count,
     ),
+    ProtectedVenue(
+        name="nado-linear-swap",
+        connect=_connect_nado,
+        instrument=_NADO.BTC_USDT_SWAP,
+        position_id=_NADO.POSITION_ID,
+        take_profit_price="35000",
+        stop_loss_price="28000",
+        seed_open=_seed_nado_open,
+        seed_flat=_seed_nado_flat,
+        protective_count=_nado_protective_count,
+    ),
 )
 
 ORDER_TYPE_VENUES = (
@@ -767,6 +819,11 @@ ORDER_TYPE_VENUES = (
         name="bitfinex-linear-swap",
         connect=lambda mp: _connect_bitfinex(mp, frozenset()),
         instrument=_BITFINEX.BTC_USDT_SWAP,
+    ),
+    OrderTypeVenue(
+        name="nado-linear-swap",
+        connect=lambda mp: _connect_nado(mp, frozenset()),
+        instrument=_NADO.BTC_USDT_SWAP,
     ),
 )
 

@@ -29,6 +29,7 @@ from unified_trading_execution.ccxt.venues.derive import DeriveLinearSwapBehavio
 from unified_trading_execution.ccxt.venues.gate import GateLinearSwapBehavior
 from unified_trading_execution.ccxt.venues.grvt import GrvtLinearSwapBehavior
 from unified_trading_execution.ccxt.venues.kraken import KrakenSpotBehavior
+from unified_trading_execution.ccxt.venues.nado import NadoLinearSwapBehavior
 from unified_trading_execution.ccxt.venues.okx import OkxLinearSwapBehavior
 from unified_trading_execution.ccxt.venues.woofipro import WoofiProLinearSwapBehavior
 
@@ -64,6 +65,9 @@ VENUE_BEHAVIORS: Mapping[ExchangeProfileKey, type[VenueBehavior]] = {
     ExchangeProfileKey(
         "grvt", CcxtMarketType.SWAP, "linear", CcxtEnvironment.SANDBOX
     ): GrvtLinearSwapBehavior,
+    ExchangeProfileKey(
+        "nado", CcxtMarketType.SWAP, "linear", CcxtEnvironment.SANDBOX
+    ): NadoLinearSwapBehavior,
     # Bitfinex paper trading lives on the production host behind TEST pairs,
     # so the profile environment is ``live`` — there is no separate endpoint.
     ExchangeProfileKey(
