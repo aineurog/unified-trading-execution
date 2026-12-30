@@ -19,6 +19,7 @@ from unified_trading_execution.ccxt.profiles import (
     ExchangeProfileKey,
     ProfileCertification,
 )
+from unified_trading_execution.ccxt.venues.aster import AsterLinearSwapBehavior
 from unified_trading_execution.ccxt.venues.base import VenueBehavior
 from unified_trading_execution.ccxt.venues.bingx import BingXLinearSwapBehavior
 from unified_trading_execution.ccxt.venues.bitfinex import BitfinexLinearSwapBehavior
@@ -65,6 +66,9 @@ VENUE_BEHAVIORS: Mapping[ExchangeProfileKey, type[VenueBehavior]] = {
     ExchangeProfileKey(
         "grvt", CcxtMarketType.SWAP, "linear", CcxtEnvironment.SANDBOX
     ): GrvtLinearSwapBehavior,
+    ExchangeProfileKey(
+        "aster", CcxtMarketType.SWAP, "linear", CcxtEnvironment.SANDBOX
+    ): AsterLinearSwapBehavior,
     ExchangeProfileKey(
         "nado", CcxtMarketType.SWAP, "linear", CcxtEnvironment.SANDBOX
     ): NadoLinearSwapBehavior,

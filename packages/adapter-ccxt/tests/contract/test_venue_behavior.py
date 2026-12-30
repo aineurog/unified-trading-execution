@@ -74,6 +74,7 @@ _WOOFI = _load_test_module("test_woofipro_adapter")
 _GRVT = _load_test_module("test_grvt_adapter")
 _BITFINEX = _load_test_module("test_bitfinex_adapter")
 _NADO = _load_test_module("test_nado_adapter")
+_ASTER = _load_test_module("test_aster_adapter")
 
 SWAP = CcxtMarketType.SWAP
 DEMO = CcxtEnvironment.DEMO
@@ -98,6 +99,7 @@ GRVT_KEY = ExchangeProfileKey("grvt", SWAP, "linear", SANDBOX)
 LIVE = CcxtEnvironment.LIVE
 BITFINEX_KEY = ExchangeProfileKey("bitfinex", SWAP, "linear", LIVE)
 NADO_KEY = ExchangeProfileKey("nado", SWAP, "linear", SANDBOX)
+ASTER_KEY = ExchangeProfileKey("aster", SWAP, "linear", SANDBOX)
 
 
 def _registry_for(key: ExchangeProfileKey) -> CcxtProfileRegistry:
@@ -522,6 +524,45 @@ def _nado_protective_count(exchange: Any) -> int:
     return len(_NADO.open_protection(exchange))
 
 
+async def _connect_aster(
+    monkeypatch: pytest.MonkeyPatch,
+    capabilities: frozenset[ProfileCapability],
+) -> tuple[CcxtAdapter, Any]:
+    recording = _ASTER.RecordingFactory()
+    monkeypatch.setattr(ccxt_async, "aster", recording)
+    registry = CcxtProfileRegistry(
+        (
+            ProfileCertification(
+                key=ASTER_KEY,
+                status=CertificationStatus.MOCK_TESTED,
+                capabilities=frozenset(capabilities),
+            ),
+        )
+    )
+    config = CcxtConfig(
+        "aster",
+        market_type=SWAP,
+        subtype="linear",
+        environment=SANDBOX,
+        account_mode="net",
+    )
+    adapter = CcxtAdapter(config, profile_registry=registry)
+    await adapter.connect()
+    return adapter, recording.instances[0]
+
+
+def _seed_aster_open(exchange: Any) -> None:
+    exchange.positions = [_ASTER.make_position()]
+
+
+def _seed_aster_flat(exchange: Any) -> None:
+    exchange.positions = [_ASTER.make_position(contracts=0.0, side=None)]
+
+
+def _aster_protective_count(exchange: Any) -> int:
+    return len(_ASTER.open_protection(exchange))
+
+
 async def _connect_kraken(monkeypatch: pytest.MonkeyPatch) -> tuple[CcxtAdapter, Any]:
     adapter = await _CAPS.connected(monkeypatch, market=_CAPS.SPOT_MARKET)
     return adapter, None
@@ -766,6 +807,17 @@ PROTECTED_VENUES = (
         seed_flat=_seed_nado_flat,
         protective_count=_nado_protective_count,
     ),
+    ProtectedVenue(
+        name="aster-linear-swap",
+        connect=_connect_aster,
+        instrument=_ASTER.BTC_USDT_SWAP,
+        position_id=_ASTER.POSITION_ID,
+        take_profit_price="35000",
+        stop_loss_price="28000",
+        seed_open=_seed_aster_open,
+        seed_flat=_seed_aster_flat,
+        protective_count=_aster_protective_count,
+    ),
 )
 
 ORDER_TYPE_VENUES = (
@@ -824,6 +876,11 @@ ORDER_TYPE_VENUES = (
         name="nado-linear-swap",
         connect=lambda mp: _connect_nado(mp, frozenset()),
         instrument=_NADO.BTC_USDT_SWAP,
+    ),
+    OrderTypeVenue(
+        name="aster-linear-swap",
+        connect=lambda mp: _connect_aster(mp, frozenset()),
+        instrument=_ASTER.BTC_USDT_SWAP,
     ),
 )
 
